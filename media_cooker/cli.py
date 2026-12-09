@@ -1,0 +1,731 @@
+"""cooker: the command line of Media Cooker — The Generative Media Kit.
+
+Every command builds its result as data (api.py) and prints it for people, or with --json as one JSON document:
+{"ok": true, "result": ...} or {"ok": false, "error": "...", "code": n}.
+Exit codes: 0 done, 1 error, 2 blocked by a gate, 3 blocked by a claim or autopilot off, 4 a shot card changed under you,
+5 held by the present gate (may_present=false).
+
+block, stills and takes use the GPU or a headless Blender, so they go through the job queue: the command queues a job,
+follows its log and ends with it (--detach returns at once). The worker runs the same command with COOKER_IN_WORKER set.
+"""
+import argparse
+import json
+import os
+import sys
+
+from . import api, gates, jobs, stop
+from .project import ProjectError, find
+from .runtime import ClaimError
+
+MARK = {"approved": "ok", "rejected": "REJECTED", "pending": "--", "changed": "CHANGED", "blocked": "blocked",
+        "stale": "STALE"}
+CODES = ((gates.GateError, 2), (ClaimError, 3), (api.ConflictError, 4))
+
+
+def in_worker():
+    return bool(os.environ.get("COOKER_IN_WORKER"))
+
+
+# printing for people
+
+def show_songs(r):
+    for s in r.get("songs", []):
+        print(f"\n  song {s['id']}  ({s['title']})   M1 brief {MARK[s['brief']]}   M4 final {MARK[s['final']]}"
+              + (f"  {s['final_file']}" if s["final_file"] else ""))
+        for rd in s["rounds"]:
+            print(f"    r{rd['round']:02d}  M2 go {MARK[rd['go']]:<8} {rd['change']}")
+            for t in rd["takes"]:
+                words = f"  \"{t['words']}\"" if t["words"] else ""
+                print(f"         {t['take']:<6} {t['op']:<7} M3 {MARK[t['verdict']]:<8} {t['file']}{words}")
+
+
+def show_status(r):
+    rev = r.get("reviewer")
+    rev_s = f"   reviewer {'on' if rev else 'off'}" if rev is not None else ""
+    print(f"{r['project']}  ({r['root']})   autopilot {'on' if r['autopilot'] else 'off'}{rev_s}")
+    if r.get("edit_sessions"):
+        print(f"  edit sessions open: {', '.join(r['edit_sessions'])}  (do not headless-save edit.blend)")
+    if r.get("kind") == "song":
+        show_songs(r)
+        for j in r["jobs"]:
+            print(f"  job {j['id']}  {j['status']}  ({j['by']})")
+        print(f"\nnext: {r['next']['action']}\n  why: {r['next']['why']}")
+        return
+    show_songs(r)
+    for g in r["gates"]:
+        label = f"cast {g['cast']}" if g["cast"] else g["name"]
+        print(f"  {g['checkpoint']} {label:<17} {MARK[g['status']]}")
+    scene = None
+    for u in r["units"]:
+        if u["scene"] != scene:
+            scene = u["scene"]
+            print(f"\n  scene {scene}" + "".join(f"  {c:<8}" for c in gates.UNIT_ORDER))
+        held = r["claims"].get(u["shot"])
+        print(f"    {u['id']:<8} {u['route']:<8}" + "".join(f"  {MARK[s['status']]:<8}" for s in u["states"])
+              + (f"  claimed by {held['by']}" if held else ""))
+        for s in u["states"]:
+            if s["detail"]:
+                print(f"             {s['checkpoint']}: {s['detail']}")
+    if not r["units"]:
+        print("  no shots yet (shots/<id>/shot.yaml)")
+    for j in r["jobs"]:
+        print(f"  job {j['id']}  {j['status']}  ({j['by']})")
+    print(f"\nnext: {r['next']['action']}\n  why: {r['next']['why']}")
+
+
+def show_job(j):
+    print(f"{j['id']:<44} {j['status']:<10} {j['by']:<18} {j['queued'][11:16]}"
+          + (f"  exit {j['exit']}" if j["exit"] not in (None, 0) else ""))
+
+
+def show(cmd, r):
+    if cmd == "status":
+        show_status(r)
+    elif cmd in ("jobs",):
+        for j in r:
+            show_job(j)
+        if not r:
+            print("no jobs")
+    elif cmd in ("job", "cancel"):
+        show_job(r)
+    elif cmd == "log":
+        for x in r:
+            files = f"  [{len(x['files'])} files]" if x.get("files") else ""
+            print(f"{x['time'][:16]}  {x['checkpoint']:<3} {x['scope']:<14} {x['verdict']:<8} {x['by']:<12} \"{x['note']}\"{files}")
+    elif cmd == "approve":
+        print(f"logged {r['checkpoint']} {r['scope']} {r['verdict']} by {r['by']} ({len(r['files'])} files)")
+    elif cmd == "where":
+        show_where(r)
+    elif cmd == "review":
+        show_review(r)
+    elif cmd == "reviewer":
+        print(f"reviewer {'on' if r['reviewer'] else 'off'}")
+    elif cmd == "voice":
+        print(f"voice pack {r['cast']} -> {r['out']}  ({len(r['files'])} files)")
+        for f in r["files"]:
+            print(f"  {f}")
+    elif cmd == "conform":
+        for x in r:
+            print(f"{x['unit']}: {x['take']} -> {x['edit']}" if x["edit"] else f"{x['unit']}: no approved take ({x['status']})")
+    elif cmd == "book":
+        print(r["text"])
+        print("book", r["book"])
+    elif cmd == "events":
+        for e in r:
+            extra = " ".join(f"{k}={v}" for k, v in e.items() if k not in ("seq", "time", "kind", "by"))
+            print(f"{e['seq']:5d} {e['time'][11:19]} {e['kind']:<14} {e['by']:<18} {extra}")
+    elif cmd == "chat":
+        if isinstance(r, dict) and "reply" in r:
+            print(r["reply"])
+            if r.get("actions"):
+                print("scene:", ", ".join(a["op"] for a in r["actions"]))
+            print("session", r["path"])
+        elif isinstance(r, dict) and isinstance(r.get("messages"), list):
+            for m in r["messages"]:
+                who = m.get("tool") or m["role"]
+                print(f"{who}: {m.get('content') or ''}")
+        elif isinstance(r, list):
+            if r and "name" in r[0] and "id" not in r[0]:
+                for m in r:
+                    print(m["name"])
+            else:
+                for s in r:
+                    print(f"{s['id']}  {s['messages']} messages  {s['title']}")
+                if not r:
+                    print("no chat sessions")
+        elif isinstance(r, dict) and "id" in r:
+            print(f"session {r['id']}  {r['path']}")
+    elif cmd == "stop":
+        for line in r["stopped"]:
+            print(line)
+        if r["cancelled"]:
+            print("cancelled jobs:", ", ".join(r["cancelled"]))
+    elif cmd in ("block", "stills", "takes", "song") and isinstance(r, dict) and "status" in r and "kind" in r:
+        show_job(r)
+    elif cmd == "song" and isinstance(r, dict):
+        for c in r.get("checks", []):
+            print(f"  {'ok ' if c['ok'] else 'NO '} {c['check']:<16} {c['detail']}")
+        for w in r.get("warnings", []):
+            print(f"  warning: {w}")
+        for ln in r.get("lines", []):
+            print(f"  {ln['syllables']:3d}  [{ln['section']}] {ln['line']}")
+        for f in r.get("made", []):
+            print(f"made {f}")
+        if r.get("note"):
+            print(r["note"])
+    elif r is not None:
+        print(json.dumps(r, indent=1, ensure_ascii=False))
+
+
+# commands
+
+def cmd_status(p, a):
+    return api.status(p, a.shot)
+
+
+def cmd_approve(p, a):
+    return api.approve(p, a.checkpoint, a.scope, a.note, a.file, a.verdict, a.by)
+
+
+def cmd_log(p, a):
+    return api.log(p, a.n)
+
+
+def cmd_gate(p, a):
+    unit = next((u for u in api.units_for(p, a.unit) if u.id == a.unit), None)
+    if unit is None:
+        raise LookupError(f"no unit {a.unit}")
+    gates.require(p, unit, *a.checkpoints)
+    return {"unit": unit.id, "open": True, "checkpoints": a.checkpoints}
+
+
+def cmd_shot(p, a):
+    if a.action == "get":
+        return api.shot_get(p, a.target)
+    if a.key is None or a.value is None:
+        raise ValueError("shot set needs <unit> <key> <value>")
+    return api.shot_set(p, a.target, a.key, a.value, a.by, a.expect)
+
+
+def cmd_media(p, a):
+    return api.media(p, a.shot)
+
+
+def cmd_where(p, a):
+    return api.where(p, a.target)
+
+
+def show_where(r):
+    print(f"shot {r['shot']}  units {', '.join(r['units'])}  fps {r['fps']}")
+    if r.get("claim"):
+        note = r["claim"].get("note")
+        print(f"  claimed by {r['claim']['by']}" + (f"  — {note}" if note else ""))
+    print(f"  {r['fps_note']}")
+    print("\nopen these:")
+    for e in r["look"]:
+        mark = "ok" if e["exists"] else "MISSING"
+        print(f"  [{mark}] {e['role']:<16} {e['path']}")
+        if e.get("note"):
+            print(f"           {e['note']}")
+    print("\nhandoff:")
+    for k, v in r["handoff"].items():
+        print(f"  {k}: {v}")
+
+
+def cmd_reviewer(p, a):
+    on = None if a.state is None else a.state == "on"
+    return {"reviewer": api.reviewer(p, on, a.by)}
+
+
+def cmd_review(p, a):
+    vision = None if getattr(a, "vision", "auto") == "auto" else (a.vision == "on")
+    return api.review(p, a.shot, present=bool(getattr(a, "present", False)), vision=vision)
+
+
+def show_review(r):
+    print(f"shot {r['shot']}  review {r['status']}  may_present={r.get('may_present')}  "
+          f"action={r.get('action')}  (may_approve={r['may_approve']})")
+    print(f"  {r['note']}")
+    if r.get("fix_hint"):
+        print(f"  fix_hint: {r['fix_hint']}")
+    if r.get("may_present") is False:
+        print("  COOKER HOLD: do not present; apply fix_hint then cooker stills/takes (no paste-patch)")
+    elif r.get("show"):
+        print(f"  COOKER SHOW: {', '.join(r['show'])}")
+    for f in r["findings"]:
+        print(f"  [{f['status']}] {f['objective']}")
+        for e in f.get("evidence") or []:
+            print(f"           {e}")
+        if f.get("note"):
+            print(f"           {f['note']}")
+    for c in r.get("candidates") or []:
+        print(f"  candidate [{c.get('status')}] {c.get('file')}  mad={c.get('board_mad')}")
+        for i in c.get("issues") or []:
+            print(f"           {i}")
+
+
+def cmd_voice(p, a):
+    if a.voice_cmd != "pack":
+        raise ValueError("voice actions: pack")
+    return api.voice_pack(p, a.cast, a.out)
+
+
+def cmd_book(p, a):
+    from . import book
+    from .runtime import Runtime
+    units = api.units_for(p, a.shot)
+    Runtime(p).check(a.by, "write prompt books", units[0].shot)
+    path = book.write(p, units)
+    return {"book": p.rel(path), "text": path.read_text()}
+
+
+def cmd_conform(p, a):
+    return api.conform(p, a.shot, a.by)
+
+
+def do_block(p, a):
+    from . import blocking, sheets
+    units = api.units_for(p, a.shot)
+    made = blocking.render(p, units, a.passes.split(","))
+    for path in made:
+        print(path, flush=True)
+    rows = []
+    for u in units:
+        cells = [(m, f"{u.id} {m.rsplit('/', 1)[1][len(u.id) + 1:-4].replace('_', ' ')}") for m in made
+                 if m.rsplit("/", 1)[1].startswith(u.id + "_")]
+        rows.append((f"{u.id}  {u.data.get('framing', '')}  ({u.data.get('duration', '?')} s)", cells))
+    sheet = units[0].folder / "board" / f"{units[0].shot}_board.png"
+    sheets.grid(rows, sheet, title=f"{units[0].shot}  {units[0].parent.get('beat', '').strip()[:110]}", cell_w=480)
+    print("sheet", sheet, flush=True)
+    return {"frames": [p.rel(m) for m in made], "sheet": p.rel(sheet)}
+
+
+def do_stills(p, a):
+    from . import stills
+    units = api.units_for(p, a.shot)
+    sheet, index, report = stills.run(p, units, api.seed_list(a.seeds), sheet_only=a.sheet_only)
+    for n, path in index.items():
+        print(f"{n:3d}  {path}", flush=True)
+    sheet_rel = p.rel(sheet) if sheet and sheet.is_file() else None
+    if sheet_rel:
+        print("sheet", sheet, flush=True)
+    out = {"candidates": {str(n): path for n, path in index.items()}, "sheet": sheet_rel} | _void()
+    if report:
+        out["review"] = {
+            "may_present": report.get("may_present"),
+            "action": report.get("action"),
+            "fix_hint": report.get("fix_hint"),
+            "show": report.get("show") or [],
+            "quarantined": report.get("quarantined") or [],
+        }
+    return out
+
+
+def _void():
+    from . import guards
+    return {"void": guards.void_note()} if guards.voided else {}
+
+
+def do_takes(p, a):
+    from . import takes
+    units = api.units_for(p, a.shot)
+    seeds = api.seed_list(a.seeds) if a.seeds else None
+    made, sheet, report = takes.run(p, units, seeds)
+    print("sheet", sheet, flush=True)
+    out = {"takes": [p.rel(v) for v in made], "sheet": p.rel(sheet)} | _void()
+    if report:
+        out["review"] = {
+            "may_present": report.get("may_present"),
+            "action": report.get("action"),
+            "fix_hint": report.get("fix_hint"),
+            "show": report.get("show") or [],
+        }
+    return out
+
+
+DIRECT = {"block": do_block, "stills": do_stills, "takes": do_takes}
+
+
+def job_args(a):
+    if a.cmd == "block":
+        return ["--passes", a.passes]
+    if a.cmd == "stills":
+        return ["--seeds", a.seeds] + (["--sheet-only"] if a.sheet_only else [])
+    return ["--seeds", a.seeds] if a.seeds else []
+
+
+def cmd_generate(p, a):
+    if in_worker():
+        result = DIRECT[a.cmd](p, a)
+        if os.environ.get("COOKER_RESULT"):
+            with open(os.environ["COOKER_RESULT"], "w") as f:
+                json.dump(result, f, ensure_ascii=False)
+        return result
+    return _follow(p, a, api.submit(p, a.cmd, a.shot, job_args(a), a.by))
+
+
+def _follow(p, a, job):
+    if a.detach:
+        return job
+    if not a.json:
+        print(f"queued {job['id']} (Ctrl-C stops following; the job keeps running; `cooker cancel {job['id']}`)", flush=True)
+    from .runtime import Runtime
+    job = jobs.wait(Runtime(p), job["id"], follow=None if a.json else lambda t: print(t, end="", flush=True))
+    if job["status"] != "done":
+        e = RuntimeError(f"job {job['id']} {job['status']} (exit {job['exit']}); log: {job['log']}")
+        e.exit_code = job["exit"] if job["exit"] in (2, 3, 4) else 1
+        raise e
+    # Surface present-gate hold after stills/takes so drivers cannot miss COOKER HOLD in the log.
+    result = job.get("result") if isinstance(job.get("result"), dict) else None
+    rev = (result or {}).get("review") if result else None
+    if not rev and a.cmd in ("stills", "takes"):
+        try:
+            from . import review as review_mod
+            path = p.root / ".media-cooker" / "reviews" / f"{a.shot}.json"
+            if path.is_file():
+                rev = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            rev = None
+    if isinstance(rev, dict) and rev.get("may_present") is False:
+        e = RuntimeError(
+            f"COOKER HOLD {a.shot}: may_present=false — do not present the sheet; "
+            f"fix_hint={rev.get('fix_hint')!r}"
+        )
+        e.exit_code = 5
+        raise e
+    return job
+
+
+def cmd_song(p, a):
+    from . import songs
+    opts = {name: getattr(a, name, None) for name in songs.ACTIONS[a.action][1]}
+    is_job = songs.ACTIONS[a.action][0]
+    if is_job and in_worker():
+        result = songs.run(p, a.action, a.song, a.by, **opts)
+        if os.environ.get("COOKER_RESULT"):
+            with open(os.environ["COOKER_RESULT"], "w") as f:
+                json.dump(result, f, ensure_ascii=False)
+        return result
+    result = api.song(p, a.action, a.song, a.by, **opts)
+    return _follow(p, a, result) if is_job else result
+
+
+def cmd_dataset(p, a):
+    from . import datasets
+    return api.dataset(p, a.action, a.name, a.by, **{o: getattr(a, o, None) for o in datasets.ACTIONS[a.action][0]})
+
+
+def cmd_fx(p, a):
+    keys = ("take", "region", "mask", "gain", "threshold") if a.effect == "glow" else ("ref", "start", "frames", "fps",
+                                                                                       "mirror")
+    return api.fx(p, a.effect, a.unit, a.by, **{k: getattr(a, k) for k in keys})
+
+
+def cmd_new(p, a):
+    from .project import create
+    return create(a.folder, a.kind, a.name)
+
+
+def cmd_claim(p, a):
+    return api.claim(p, a.shot, a.by, note=getattr(a, "note", None))
+
+
+def cmd_release(p, a):
+    return api.release(p, a.shot, a.by)
+
+
+def cmd_autopilot(p, a):
+    on = None if a.state is None else a.state == "on"
+    return {"autopilot": api.autopilot(p, on, a.by)}
+
+
+def cmd_jobs(p, a):
+    return api.jobs_list(p, active_only=not a.all)
+
+
+def cmd_job(p, a):
+    j = api.job(p, a.id)
+    if a.wait:
+        from .runtime import Runtime
+        j = jobs.wait(Runtime(p), a.id, follow=None if a.json else lambda t: print(t, end="", flush=True))
+    return j
+
+
+def cmd_cancel(p, a):
+    return api.cancel(p, a.id, a.by)
+
+
+def cmd_stop(p, a):
+    if p is None:
+        return {"cancelled": [], "stopped": stop.everything()}
+    return api.stop(p, a.by)
+
+
+def cmd_events(p, a):
+    return api.events(p, a.since)
+
+
+def cmd_worker(p, a):
+    return {"worker": jobs.work(p)}
+
+
+def cmd_mcp(p, a):
+    from . import mcp_server
+    if a.as_given:
+        os.environ["COOKER_ACTOR"] = a.by
+    mcp_server.run(str(p.root))
+
+
+def cmd_files(p, a):
+    items = api.files(p, a.shot, stage=a.stage)
+    if not a.json:
+        for it in items:
+            mark = " " if it.get("exists") else " (missing)"
+            extra = " [CUSTOM]" if it.get("custom") else ""
+            print(f"  {it['stage']:7s} {it['label']:26s} {it['path']}{mark}{extra}")
+    return items
+
+
+def cmd_workflow(p, a):
+    enable = True if a.use else (False if a.reset else None)
+    res = api.workflow(p, a.shot, a.kind, enable=enable, overwrite=a.overwrite)
+    if not a.json:
+        rows = res if isinstance(res, list) else [res]
+        for r in rows:
+            mode = "CUSTOM OVERRIDE ON" if r.get("custom") else "default adapter"
+            print(f"  {r['unit']} {r['kind']}: {r['path']}  [{mode}]")
+            if r.get("comfy_copy"):
+                print(f"    ComfyUI copy: {r['comfy_copy']}")
+    return res
+
+
+def cmd_resume(p, a):
+    res = api.resume(p, a.shot, by=a.by, release=not a.keep_claim, dirty_board=a.dirty_board)
+    if not a.json:
+        print(f"resumed {res['shot']}: claim_released={res['claim_released']} dirty_board={res['dirty_board']}")
+        if res["changed_checkpoints"]:
+            print(f"  changed: {', '.join(res['changed_checkpoints'])}")
+        if res["custom_workflows"]:
+            labels = [f"{w['unit']}:{w['kind']}" if isinstance(w, dict) else str(w) for w in res["custom_workflows"]]
+            print(f"  custom workflows: {', '.join(labels)}")
+        nxt = res.get("next") or {}
+        if nxt.get("do"):
+            print(f"  next: {nxt['do']}")
+    return res
+
+
+def cmd_chat(p, a):
+    from . import chat
+    if a.chat_cmd == "sessions":
+        return chat.sessions(p)
+    if a.chat_cmd == "new":
+        return chat.new_session(p, a.title, a.from_session)
+    if a.chat_cmd == "show":
+        return chat.show(p, a.session)
+    if a.chat_cmd == "rename":
+        return chat.rename(p, a.session, a.title)
+    if a.chat_cmd == "models":
+        return chat.models(p)
+    return chat.send(p, a.text, a.session, a.by, a.model, a.shot, getattr(a, "scene", None))
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="cooker", description="Media Cooker — The Generative Media Kit")
+    p.add_argument("--project", help="project folder (default: COOKER_PROJECT, or the nearest project.yaml)")
+    p.add_argument("--json", action="store_true", help="print one JSON document")
+    p.add_argument("--as", dest="by", default=None,
+                   help="who is acting: director, director (studio), agent:<name> (default: COOKER_ACTOR, or director on a TTY, else agent:cli)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def cmd(name, fn, help):
+        s = sub.add_parser(name, help=help)
+        s.set_defaults(fn=fn)
+        return s
+
+    s = cmd("status", cmd_status, "checkpoint states, claims, jobs, and the next action with why")
+    s.add_argument("shot", nargs="?")
+
+    s = cmd("approve", cmd_approve, "record a director decision, verbatim")
+    s.add_argument("checkpoint", help="C1..C8, M1..M4 for songs, D1 for dataset images")
+    s.add_argument("scope", help="project | cast:NAME | scene:N | shot:ID | song:ID | song:ID/rNN | dataset:NAME/bNN")
+    s.add_argument("--note", required=True, help="the director's words, verbatim")
+    s.add_argument("--file", action="append", default=[], help="an approved file (repeat)")
+    s.add_argument("--verdict", choices=("approved", "rejected", "note"), default="approved")
+
+    s = cmd("log", cmd_log, "the latest decisions")
+    s.add_argument("-n", type=int, default=20)
+
+    s = cmd("gate", cmd_gate, "exit 2 unless the unit has these checkpoints approved")
+    s.add_argument("unit")
+    s.add_argument("checkpoints", nargs="+")
+
+    s = cmd("shot", cmd_shot, "read a shot card, or set one value in it (comments and layout kept)")
+    s.add_argument("action", choices=("get", "set"))
+    s.add_argument("target", help="shot or unit")
+    s.add_argument("key", nargs="?", help="dotted, relative to the unit: take.prompt, camera.lens")
+    s.add_argument("value", nargs="?", help="YAML: 0.7, [1, 2], 'text'")
+    s.add_argument("--expect", help="hash from shot get; refuse (exit 4) if the card changed since")
+
+    s = cmd("media", cmd_media, "a shot's board frames, still candidates and takes, with what is approved")
+    s.add_argument("shot")
+    s = cmd("where", cmd_where, "paths to open for manual work on a shot, unit, still, or take")
+    s.add_argument("target", help="shot id, unit id, or media filename")
+
+    s = cmd("block", cmd_generate, "job: grey blocking and lit preview frames from each unit's camera, plus a board sheet")
+    s.add_argument("shot")
+    s.add_argument("--passes", default="grey,preview")
+    s = cmd("stills", cmd_generate, "job: start-frame candidates from each unit's lit blocking frame, plus a numbered sheet")
+    s.add_argument("shot")
+    s.add_argument("--seeds", default="1,2,3,4")
+    s.add_argument("--sheet-only", action="store_true", help="rebuild the sheet from candidates already made")
+    s = cmd("takes", cmd_generate, "job: run a shot's prompt book (after C6) and make a contact sheet of the takes")
+    s.add_argument("shot")
+    s.add_argument("--seeds", help="override the book's seeds, e.g. 5,6")
+    for name in DIRECT:
+        sub.choices[name].add_argument("--detach", action="store_true", help="queue and return the job at once")
+
+    s = cmd("book", cmd_book, "write the prompt book for a shot (C6) with the GPU time it will cost")
+    s.add_argument("shot")
+    s = cmd("conform", cmd_conform, "copy each unit's approved take to its fixed edit path")
+    s.add_argument("shot")
+
+    s = cmd("claim", cmd_claim, "drive a shot yourself; agents cannot change a shot the director has claimed")
+    s.add_argument("shot")
+    s.add_argument("--note", help="what you are doing by hand (shown in status/where)")
+    s = cmd("release", cmd_release, "give a claimed shot back")
+    s.add_argument("shot")
+    s = cmd("autopilot", cmd_autopilot, "show, or turn on or off, whether agents may run jobs and edit shots")
+    s.add_argument("state", nargs="?", choices=("on", "off"))
+    s = cmd("reviewer", cmd_reviewer, "show, or turn on or off, the independent objective reviewer (default off)")
+    s.add_argument("state", nargs="?", choices=("on", "off"))
+    s = cmd("review", cmd_review, "check a shot against stated objectives / present gate; never approves")
+    s.add_argument("shot")
+    s.add_argument("--present", action="store_true",
+                   help="pre-present gate: heuristics (+ optional vision); sets may_present")
+    s.add_argument("--vision", choices=("auto", "on", "off"), default="auto",
+                   help="with --present: Ollama vision check (auto if ollama.model set)")
+    s = cmd("voice", cmd_voice, "voice reference kits for a cast member")
+    voice_sub = s.add_subparsers(dest="voice_cmd", required=True)
+    vp = voice_sub.add_parser("pack", help="copy casting/<cast>/voice refs into a reusable kit")
+    vp.add_argument("cast", help="cast member name")
+    vp.add_argument("--out", help="destination folder (default casting/<cast>/voice_pack)")
+
+    s = cmd("jobs", cmd_jobs, "the job queue (active jobs; --all for history)")
+    s.add_argument("--all", action="store_true")
+    s = cmd("job", cmd_job, "one job; --wait follows it to the end")
+    s.add_argument("id")
+    s.add_argument("--wait", action="store_true")
+    s = cmd("cancel", cmd_cancel, "cancel a queued or running job")
+    s.add_argument("id")
+    cmd("stop", cmd_stop, "cancel every job, ComfyUI's queue and running job, and background Blender renders")
+    s = cmd("events", cmd_events, "what happened since event number N")
+    s.add_argument("--since", type=int, default=0)
+    cmd("worker", cmd_worker, "run the job queue (started automatically by the first job)")
+    cmd("mcp", cmd_mcp, "serve the kit over MCP (stdio) for agents; actor COOKER_ACTOR or agent:mcp")
+
+    s = cmd("new", cmd_new, "make a project folder with a project.yaml (song or music_video)")
+    s.add_argument("folder")
+    s.add_argument("--kind", choices=("song", "music_video"), default="song")
+    s.add_argument("--name")
+
+    from .songs import ACTIONS
+    s = cmd("song", cmd_song, "songs with YuE2: brief M1, rounds of up to 4 takes (go M2, verdicts M3), final M4")
+    song_sub = s.add_subparsers(dest="action", required=True)
+    helps = {"new": "a song folder with song.yaml and lyrics.txt", "check": "advice on the style tags and lyrics",
+             "doctor": "what the song tools need, checked read-only (ComfyUI, YuE2 nodes, models, DAWs)",
+             "transcribe": "job: the song's references as ABC scores", "plan": "job: plan the round's scores",
+             "round": "open the next round, naming its one change", "tempo": "a copy of a score at a new BPM",
+             "render": "job: render a take from a saved score", "retake": "job: Edit Track retake of bars of a take",
+             "words": "job: Edit Track new words on bars of a take", "stems": "job: the voice of a take, separated",
+             "lift": "raise the picked take's voice with its own stem", "archive": "job: keep the picked take, "
+             "its stems, score and lineage in final/", "barmap": "bar and section times of the final take",
+             "session": "job: the final take's stems as a DAW session (blender or lmms); --render mixes it"}
+    for action, (is_job, opts) in ACTIONS.items():
+        a = song_sub.add_parser(action, help=helps[action])
+        a.add_argument("song", nargs="?" if action == "doctor" else None)
+        for name, kind in opts.items():
+            if kind is bool:
+                a.add_argument("--" + name, action="store_true")
+            elif kind is list:
+                a.add_argument("--" + name, action="append")
+            else:
+                a.add_argument("--" + name, type=kind)
+        if is_job:
+            a.add_argument("--detach", action="store_true", help="queue and return the job at once")
+
+    from . import datasets
+    s = cmd("dataset", cmd_dataset, "a LoRA dataset: screened batches (D1), rejected/, contact sheets, export")
+    ds_sub = s.add_subparsers(dest="action", required=True)
+    for action, (opts, help_) in datasets.ACTIONS.items():
+        a = ds_sub.add_parser(action, help=help_)
+        a.add_argument("name")
+        for name, required in opts.items():
+            a.add_argument("--" + name, required=required)
+
+    s = cmd("fx", cmd_fx, "beat effects for a music video, from the song's bar map")
+    fx_sub = s.add_subparsers(dest="effect", required=True)
+    a = fx_sub.add_parser("glow", help="pulse bright line work on the beats, on a unit's approved take")
+    a.add_argument("unit")
+    a.add_argument("--take", help="default: the unit's C7-approved take")
+    a.add_argument("--region", choices=("frame", "chest"), default="frame")
+    a.add_argument("--mask", help="a mask image: glow only inside its white part")
+    a.add_argument("--gain", type=float)
+    a.add_argument("--threshold", type=int, help="brightness (0-255) that counts as line work; default 120")
+    a = fx_sub.add_parser("warp", help="retime reference footage so its movement accents land on the beats")
+    a.add_argument("unit")
+    a.add_argument("--ref", required=True, help="reference video in the project")
+    a.add_argument("--start", type=float, required=True, help="second of the reference where the phrase starts")
+    a.add_argument("--frames", type=int)
+    a.add_argument("--fps", type=int)
+    a.add_argument("--mirror", action="store_true")
+
+    s = cmd("files", cmd_files, "list editable source and artifact files for a shot by stage (C4–C7)")
+    s.add_argument("shot")
+    s.add_argument("--stage", choices=("C4", "C5", "C6", "C7", "project"))
+
+    s = cmd("workflow", cmd_workflow, "export or toggle a custom ComfyUI workflow JSON for manual editing")
+    s.add_argument("shot")
+    s.add_argument("kind", choices=("still", "take"))
+    s.add_argument("--use", action="store_true", help="enable the exported workflow JSON as the active override")
+    s.add_argument("--reset", action="store_true", help="disable custom override and revert to built-in adapter")
+    s.add_argument("--overwrite", action="store_true", help="re-export default workflow JSON, overwriting edits")
+
+    s = cmd("resume", cmd_resume, "re-sync pipeline state after manual edits in Blender, ComfyUI, or external tools")
+    s.add_argument("shot")
+    s.add_argument("--keep-claim", action="store_true", help="do not release the director's claim on this shot")
+    s.add_argument("--dirty-board", action="store_true", help="mark C4 blocking passes stale so they re-render")
+
+    s = cmd("chat", cmd_chat, "talk to a local Ollama model; the thread is saved under .media-cooker/chat/")
+    chat_sub = s.add_subparsers(dest="chat_cmd", required=True)
+    chat_sub.add_parser("sessions", help="list saved threads")
+    chat_sub.add_parser("models", help="models installed in the project's Ollama")
+    n = chat_sub.add_parser("new", help="start a thread, optionally copying an older one")
+    n.add_argument("--title")
+    n.add_argument("--from", dest="from_session", help="copy this session's messages into the new one")
+    sh = chat_sub.add_parser("show", help="print one thread")
+    sh.add_argument("session")
+    rn = chat_sub.add_parser("rename", help="name a thread; the id stays the same")
+    rn.add_argument("session")
+    rn.add_argument("--title", required=True)
+    sd = chat_sub.add_parser("send", help="append a message, run tools, and save the thread")
+    sd.add_argument("--text", required=True)
+    sd.add_argument("--session", help="continue this thread; omitted: start a new one")
+    sd.add_argument("--model", help="override ollama.model")
+    sd.add_argument("--shot", help="shot selected in the menu; a shot named in the message wins")
+    sd.add_argument("--scene", help="JSON snapshot of the open Blender scene, written by the Studio chat")
+    return p
+
+
+def main(argv=None):
+    a = parser().parse_args(argv)
+    a.as_given = a.by is not None
+    if a.by is None:
+        from .runtime import actor_default
+        a.by = actor_default()
+    if not hasattr(a, "detach"):
+        a.detach = False
+    try:
+        try:
+            p = None if a.cmd == "new" else find(a.project)
+        except ProjectError:
+            if a.cmd != "stop":
+                raise
+            p = None
+        result = a.fn(p, a)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as e:
+        code = getattr(e, "exit_code", None) or next((c for t, c in CODES if isinstance(e, t)), 1)
+        if not isinstance(e, (ProjectError, LookupError, ValueError, FileNotFoundError, RuntimeError, gates.GateError,
+                              ClaimError, api.ConflictError)):
+            raise
+        if a.json:
+            print(json.dumps({"ok": False, "error": str(e), "code": code}, ensure_ascii=False))
+        else:
+            print(f"cooker: {e}", file=sys.stderr)
+        return code
+    if a.json:
+        print(json.dumps({"ok": True, "result": result}, ensure_ascii=False, default=str))
+    elif not (in_worker() and (a.cmd in DIRECT or a.cmd == "song")):
+        show(a.cmd, result)
+    return 0

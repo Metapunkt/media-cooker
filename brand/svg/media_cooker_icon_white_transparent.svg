@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg"
+     xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+     width="260" height="260" viewBox="0 0 260 260">
+  <g id="stove-icon" transform="translate(10,10)">
+    <rect x="10" y="10" width="220" height="220" rx="42" ry="42"
+          fill="none" stroke="#ffffff" stroke-width="20" stroke-linejoin="round"/>
+    <circle cx="76" cy="76" r="24" fill="#ffffff"/>
+    <circle cx="164" cy="76" r="24" fill="#ffffff"/>
+    <circle cx="76" cy="164" r="24" fill="#ffffff"/>
+    <!-- Radiating concentric 4th burner from media_cooker_sketch.svg -->
+    <circle cx="164" cy="164" r="8.8738" fill="#ffffff"/>
+    <circle cx="164" cy="164" r="21.0" fill="none" stroke="#ffffff" stroke-width="2.034"/>
+    <circle cx="164" cy="164" r="24.2347" fill="none" stroke="#ffffff" stroke-width="1.2946"/>
+    <circle cx="164" cy="164" r="27.3119" fill="none" stroke="#ffffff" stroke-width="0.6051"/>
+    <circle cx="164" cy="164" r="30.389" fill="none" stroke="#ffffff" stroke-width="0.3559"/>
+    <circle cx="164" cy="164" r="33.4982" fill="none" stroke="#ffffff" stroke-width="0.2542"/>
+    <circle cx="164" cy="164" r="37.4628" fill="none" stroke="#ffffff" stroke-width="0.1525"/>
+    <circle cx="164" cy="164" r="43.0759" fill="none" stroke="#ffffff" stroke-width="0.1017"/>
+  </g>
+</svg>

@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "media-cooker"
+version = "0.1.0"
+description = "Media Cooker — The Generative Media Kit: director-gated film, still, video, and music pipelines for Blender, ComfyUI, and AI agents."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PyYAML>=6.0",
+    "ruamel.yaml>=0.18",
+    "Pillow>=10.0",
+    "mcp>=1.0",
+]
+
+[project.scripts]
+cooker = "media_cooker.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["media_cooker*"]

@@ -1,0 +1,16 @@
+schema_version = "1.0.0"
+
+id = "media_cooker"
+version = "0.1.0"
+name = "Media Cooker Studio"
+tagline = "Director's panels for Media Cooker — The Generative Media Kit"
+maintainer = "Media Cooker"
+type = "add-on"
+
+blender_version_min = "5.1.0"
+
+tags = ["Sequencer", "3D View", "Animation"]
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Reads the project's shots and runs the cooker command line"
