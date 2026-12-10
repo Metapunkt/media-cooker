@@ -118,7 +118,10 @@ def run(project, units, seeds, sheet_only=False):
     out_dir.mkdir(parents=True, exist_ok=True)
     made_now = []
     if not sheet_only:
-        from . import workspace
+        from . import preflight, workspace
+        pf = preflight.check(project, units[0].shot)
+        for w in pf.get("warnings") or []:
+            print(f"COOKER PREFLIGHT WARN {w}", flush=True)
         for u in units:
             for state in (u.data.get("still") or {}):
                 if not u.data.get("still_from"):
@@ -141,12 +144,13 @@ def run(project, units, seeds, sheet_only=False):
                             paths.append(dst)
                 else:
                     paths, prompt = still.generate(project, comfy, u, state, seeds, out_dir)
-                made_now.extend(paths)
                 if u.data.get("still_reframe") == "board":
                     reframed = [out_dir / f"{u.id}_{state}_s{s}.png" for s in seeds
                                 if (out_dir / f"{u.id}_{state}_s{s}.png").is_file()]
                     if reframed:
                         reframe(project, u, state, reframed)
+                guards.record_provenance(project, paths, source="cooker", kind="stills", unit_id=u.id)
+                made_now.extend(paths)
                 if prompt:
                     (out_dir / f"{u.id}_{state}_prompt.txt").write_text(prompt + "\n")
     if comfy:
@@ -161,9 +165,18 @@ def run(project, units, seeds, sheet_only=False):
             report["quarantined"] = quarantined
             review_mod.write_report(project, report)
             print(f"COOKER QUARANTINE {units[0].shot}: moved {len(quarantined)} failing still(s) to _failed_gate/", flush=True)
+        sheet = out_dir / f"{units[0].shot}_stills.png"
+        if report.get("action") == "inspect_required":
+            # Keep awaiting_agent_review candidates in place for steering-agent inspection,
+            # but withhold any stale contact sheet until structured verdict clears them.
+            if sheet.is_file():
+                hold_dir = out_dir / "_hold"
+                hold_dir.mkdir(parents=True, exist_ok=True)
+                sheet.replace(hold_dir / f"pending_{sheet.name}")
+            (out_dir / f"{units[0].shot}_stills.json").write_text("{}\n")
+            return None, {}, report
         held = not bool(report.get("may_present"))
         guards.record_run(project, units, "stills", held=held)
-        sheet = out_dir / f"{units[0].shot}_stills.png"
         if held:
             held_moved = []
             hold_dir = out_dir / "_hold"

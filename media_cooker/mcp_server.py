@@ -15,9 +15,13 @@ queue; submit returns at once, then follow it with job or events. Look at contac
 Approvals belong to the director: call approve only with the director's own words, verbatim, as the note. Your own
 remarks are verdict "note". If a tool says a shot is claimed or autopilot is off, stop and ask the director.
 Use where to list absolute paths when the director (or you) will open a still/take in Blender or ComfyUI.
-If status.reviewer is on, after stills/takes read COOKER REVIEW / COOKER HOLD / COOKER SHOW (or review present=true).
-If may_present is false (action hold), do not show the sheet — apply fix_hint via cooker stills/takes (≤4 seeds) or
-ask the director. Never paste-patch candidates. may_approve is always false; never self-approve.
+The reviewer is ON by default and fails closed (missing/errored vision or any defect holds the batch). After stills
+or takes, read COOKER REVIEW / COOKER HOLD / COOKER SHOW (or review present=true).
+If may_present is false (action hold), do not show the sheet — diagnose root cause (visual input/board vs route/params
+vs wording), apply one targeted fix, and verify on 1 seed via cooker stills/takes, or ask the director. Never
+paste-patch candidates outside Cooker. Even when may_present is true, inspect EVERY passing candidate at full resolution
+with view before showing anything to the director — automated checks are a floor, not your eyes. may_approve is always
+false; never self-approve. Run preflight before generating to inspect the exact staged images and open director flags.
 
 """ + route()
 
@@ -159,17 +163,108 @@ def build(project_path=None):
 
     @tool
     def reviewer(state: str | None = None) -> dict:
-        """Show or set the objective reviewer (on|off). Default off. Director only to change."""
+        """Show or set the objective reviewer (on|off). Default on. Director only to toggle on/off."""
         on = None if state is None else state == "on"
-        return {"reviewer": api.reviewer(p, on, actor)}
+        api.reviewer(p, on, actor)
+        return api.reviewer_config(p)
 
     @tool
-    def review(shot: str, present: bool = False, vision: str = "auto") -> dict:
-        """Check a shot against objectives / taste memory. Never approves.
-        present=true runs the pre-present gate (may_present, fix_hint, candidates).
-        vision: auto|on|off with present. If may_present is false, do not show the sheet; apply fix_hint or ask."""
+    def reviewer_config(
+        provider: str | None = None,
+        model: str | None = None,
+        url: str | None = None,
+        api_key_env: str | None = None,
+        think: bool | None = None,
+        agent_vision: bool | None = None,
+        agent_model: str | None = None,
+        api_provider: str | None = None,
+        api_model: str | None = None,
+        local_model: str | None = None,
+        reset: bool = False,
+    ) -> dict:
+        """Show or configure reviewer vision routing (auto | agent | ollama | openai | anthropic | gemini).
+        In auto mode, Cooker feeds images to the steering vision-capable agent when agent_vision=true,
+        falling back to api (openai/anthropic/gemini) then local (ollama), and failing closed if none."""
+        api_tier = {k: v for k, v in (("provider", api_provider), ("model", api_model)) if v is not None} or None
+        local_tier = ({"model": local_model} if local_model is not None else None)
+        return api.reviewer_config(
+            p, provider=provider, model=model, url=url, api_key_env=api_key_env, think=think,
+            agent_vision=agent_vision, agent_model=agent_model, api=api_tier, local=local_tier,
+            reset=reset, by=actor,
+        )
+
+    @tool
+    def preflight(shot: str) -> dict:
+        """Pre-flight audit: exact Picture 1..3 stack, assembled prompt, structural risks, and open director flags."""
+        return api.preflight(p, shot)
+
+    @tool
+    def review(
+        shot: str,
+        present: bool = False,
+        vision: str = "auto",
+        provider: str | None = None,
+        model: str | None = None,
+        agent_vision: bool | None = None,
+        quarantine: bool = False,
+    ) -> dict:
+        """Check a shot against objectives / taste memory / fail-closed present gate. Never approves.
+        present=true runs provenance + heuristics + vision (fails closed if vision unavailable/errors).
+        If action is inspect_required, call review_inspect to view candidate images and review_verdict to submit."""
         v = None if vision == "auto" else (vision == "on")
-        return api.review(p, shot, present=bool(present), vision=v)
+        return api.review(
+            p, shot, present=bool(present), vision=v, provider=provider, model=model,
+            quarantine=quarantine, caller=actor, agent_vision=agent_vision,
+        )
+
+    @tool
+    def review_inspect(shot: str, max_size: int = 1400) -> list:
+        """Return pending steering-agent review requests PLUS native Image blocks (board, candidate, crops/strips)
+        so a vision-capable steering agent inspects them directly before calling review_verdict."""
+        import json as _json
+        from PIL import Image as PImage
+        rep_path = p.root / ".media-cooker" / "reviews" / f"{shot}.json"
+        rep = None
+        if rep_path.is_file():
+            try:
+                loaded = _json.loads(rep_path.read_text())
+                if isinstance(loaded, dict) and loaded.get("action") == "inspect_required":
+                    rep = loaded
+            except (OSError, _json.JSONDecodeError):
+                rep = None
+        if rep is None:
+            rep = api.review(p, shot, present=True, provider="agent", caller=actor, agent_vision=True)
+        reqs = rep.get("agent_review_requests") or []
+        out: list = [_json.dumps({
+            "shot": rep.get("shot"),
+            "stage": rep.get("stage"),
+            "action": rep.get("action"),
+            "agent_review_requests": reqs,
+            "instruction": "Inspect EVERY image below carefully, then submit structured verdicts via review_verdict.",
+        }, ensure_ascii=False, indent=2)]
+        seen_paths: set[str] = set()
+        for req in reqs:
+            for im_meta in req.get("images") or []:
+                abs_p = im_meta.get("abs_path")
+                if not abs_p or abs_p in seen_paths:
+                    continue
+                seen_paths.add(abs_p)
+                from pathlib import Path as _Path
+                fp = _Path(abs_p)
+                if fp.is_file():
+                    im = PImage.open(fp).convert("RGB")
+                    im.thumbnail((max_size, max_size))
+                    buf = io.BytesIO()
+                    im.save(buf, "JPEG", quality=90)
+                    out.append(f"[{im_meta.get('role')}] {im_meta.get('path')} (for {req.get('file')})")
+                    out.append(Image(data=buf.getvalue(), format="jpeg"))
+        return out
+
+    @tool
+    def review_verdict(shot: str, verdict: dict | list, model: str | None = None) -> dict:
+        """Submit structured steering-agent vision verdict(s) for a shot awaiting_agent_review,
+        validating all required booleans/notes/checks, quarantining failures, and rebuilding the sheet or holding."""
+        return api.review_verdict(p, shot, verdict, by=actor, model=model, finalize=True)
 
     @tool
     def voice_pack(cast: str, out: str | None = None) -> dict:

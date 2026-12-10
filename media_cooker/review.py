@@ -1,21 +1,23 @@
 """Independent objective checks for a shot. Never records approved/rejected.
 
-The director toggles the reviewer with `cooker reviewer on|off` (default off). When on, after stills/takes
-Cooker runs a present-gate review: taste memory from the card + decisions.log, hard heuristics (and optional
-Ollama vision), then sets may_present. Agents must not show the sheet when may_present is false.
-Taste stays with the director; may_approve is always false.
+The reviewer is ON by default (`cooker reviewer on|off`, director-only to toggle). When on, after stills
+and takes Cooker runs a fail-closed present-gate review: provenance, taste memory from the card +
+decisions.log, hard heuristics, and vision QC (continuity + standalone anatomy/artefact audit + per-shot
+checks). Missing/errored vision or any listed defect holds the batch (`may_present=False`).
+Taste stays with the director; `may_approve` is always false.
 """
 from __future__ import annotations
 
-import base64
-import io
+import hashlib
 import json
 import math
+import os
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import decisions, faces, gates, shots
+from . import decisions, faces, gates, guards, metaprompts, preflight, shots, vision
 from .handoff import edit_path, polish_dir
 from .runtime import Runtime
 
@@ -25,8 +27,12 @@ STRUCTURAL = {
     "C7 take exists only after C5/C6 when those gates apply",
 }
 
-# Mean / tile-median absolute RGB difference vs board: below this ≈ still is still the board.
-BOARD_LIKE_MAD = 12.0
+# Mean / tile-median absolute RGB difference vs board on downsampled thumbnails:
+# below 10.0 catches raw board pass-throughs and thin 3D proxy paint-overs before vision QC.
+BOARD_LIKE_MAD = 10.0
+# Cast subject region RGB MAD vs 3D board proxy (when subject box/matte exists):
+# below 14.0 catches unchanged/thinly-repainted 3D character proxies (empirical: proxy paint-overs 10-12 vs real repaint 35+).
+SUBJECT_PROXY_MAD = 14.0
 # Low-frequency luminance correlation vs board (on non-flat boards): below this on sub-1.0 denoise ≈ layout rewrite/drift.
 LAYOUT_CORR_MIN = 0.50
 # still_preserve: still vs source inside the ID matte; above this ⇒ paste did not stick.
@@ -43,6 +49,23 @@ _BAD_PRESERVE_DIRS = {"_hold", "_failed_gate", "_void"}
 # must not rescue may_present after a failed re-run.
 LATEST_BATCH = 4
 DEFAULT_PLATE_CANON = None
+
+_TRIVIAL_DEFECTS = {
+    "", "none", "none.", "no", "no defects", "no defects.", "no defects observed",
+    "no defects observed.", "n/a", "na", "nil", "nothing", "clean", "ok", "none found",
+}
+
+
+def _clean_defects(raw) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        s = " ".join(str(item or "").split()).strip()
+        if s.lower().rstrip(".") in _TRIVIAL_DEFECTS or s.lower() in _TRIVIAL_DEFECTS:
+            continue
+        out.append(s[:240])
+    return out
 
 
 def objectives_for(unit) -> list[str]:
@@ -94,7 +117,6 @@ def taste_memory(project, shot: str) -> list[dict]:
     for r in decisions.read(project):
         sc = r.get("scope") or ""
         if sc != scope_shot and sc != "project" and not sc.startswith(f"shot:{shot}"):
-            # same scene prefix e.g. shot:2.01 notes only; allow scene:N loosely via shot id
             if not (sc.startswith("shot:") and sc.split(":", 1)[1].split(".")[0] == str(shot).split(".")[0]):
                 continue
         if r.get("verdict") not in ("note", "rejected", "approved"):
@@ -107,19 +129,20 @@ def taste_memory(project, shot: str) -> list[dict]:
             "verdict": r.get("verdict"),
             "checkpoint": r.get("checkpoint"),
             "scope": sc,
+            "by": r.get("by"),
             "text": note[:500],
         })
     return out[-48:]
 
 
-def _check_void(p, unit, *, only_files: list | None = None) -> list[dict]:
-    from . import guards
+def _check_void(p, unit, *, only_files: list | None = None, stage: str | None = None) -> list[dict]:
     findings = []
     # When reviewing a specific freshly generated batch (only_files is not None), only block on voids
     # produced by THIS run (guards.voided) so stale _void/ files from earlier runs do not permanently
     # poison later clean batches. Standalone review (only_files is None) checks all files in _void/.
     run_voids = {Path(v).resolve() for v in guards.voided} if only_files is not None else None
-    for sub in ("stills", "takes"):
+    subs = ("takes",) if stage == "C7" else (("stills",) if stage == "C5" else ("stills", "takes"))
+    for sub in subs:
         void = unit.folder / sub / "_void"
         if void.is_dir():
             files = sorted(f for f in void.iterdir() if f.is_file())
@@ -157,13 +180,18 @@ def _check_void(p, unit, *, only_files: list | None = None) -> list[dict]:
     return findings
 
 
+def _unit_state_map(p, unit, records) -> dict[str, gates.State]:
+    return {s.checkpoint: s for s in gates.unit_states(p, unit, records=records)}
+
+
 def _check_files(p, unit, records) -> list[dict]:
     findings = []
+    smap = _unit_state_map(p, unit, records)
     for c, folder, pattern in (
         ("C5", "stills", f"{unit.id}_*_s*.png"),
         ("C7", "takes", f"{unit.id}_*.mp4"),
     ):
-        st = gates.state(p, c, unit, records=records)
+        st = smap.get(c) or gates.state(p, c, unit, records=records)
         if st.status == "approved" and st.record:
             for rel in st.record.get("files", {}):
                 if unit.owns(rel) and not (p.root / rel).is_file():
@@ -177,7 +205,7 @@ def _check_files(p, unit, records) -> list[dict]:
                     })
         folder_path = unit.folder / folder
         cands = list(folder_path.glob(pattern)) if folder_path.is_dir() else []
-        if st.status == "pending" and cands:
+        if st.status in ("pending", "stale") and cands:
             findings.append({
                 "id": f"pending_{c}",
                 "status": "unsure",
@@ -187,7 +215,7 @@ def _check_files(p, unit, records) -> list[dict]:
                 "blocks_present": False,
             })
     edit = edit_path(unit)
-    st7 = gates.state(p, "C7", unit, records=records)
+    st7 = smap.get("C7") or gates.state(p, "C7", unit, records=records)
     if st7.status == "approved" and not edit.is_file():
         findings.append({
             "id": "edit_missing",
@@ -335,15 +363,14 @@ def _mask_iou(pts_a: set[tuple[int, int]], pts_b: set[tuple[int, int]]) -> float
     return len(pts_a & pts_b) / union if union else 0.0
 
 
-def _preserve_seam(still_im, board_im, id_im, ox: int = 0, oy: int = 0) -> dict | None:
-    """Measure step-edge discontinuity across the #00FF00 preserve perimeter in candidate vs board.
-    A misplaced/floating paste cuts over smooth wall (low board jump, high candidate jump -> high excess & ratio)."""
+def _preserve_seam(still_im, board_im, id_im, ox: int = 0, oy: int = 0, *, color: str = "#00FF00", tol: int = 48) -> dict | None:
+    """Measure step-edge discontinuity across the color-keyed preserve perimeter in candidate vs board."""
     from PIL import Image
     still = still_im.convert("RGB")
     board = board_im.convert("RGB").resize(still.size, Image.LANCZOS)
     idi = id_im.convert("RGB").resize(still.size, Image.NEAREST)
     w, h = still.size
-    pts = set(_green_mask_points(idi))
+    pts = set(metaprompts.color_mask_points(idi, color=color, tol=tol))
     if len(pts) < 64:
         return None
     ps, pb = still.load(), board.load()
@@ -373,22 +400,27 @@ def _preserve_seam(still_im, board_im, id_im, ox: int = 0, oy: int = 0) -> dict 
     return {"still": round(ms, 1), "board": round(mb, 1), "excess": round(excess, 1), "ratio": round(ratio, 2)}
 
 
-def _taste_themes(memory: list[dict]) -> set[str]:
+def _taste_themes(memory: list[dict], project=None) -> set[str]:
     texts = " ".join(
         m.get("text", "") for m in memory
         if m.get("verdict") in ("note", "rejected") or m.get("source") == "card"
     ).lower()
     themes = set()
-    if "concentric" in texts or "outfitter" in texts or "twin-rail" in texts or "twin rail" in texts:
-        themes.add("outfitter")
-    if "iya" in texts or "abeokuta" in texts or "native woman" in texts:
-        themes.add("plate")
-    if "plate" in texts and ("frame" in texts or "iya" in texts or "abeokuta" in texts or "photograph" in texts):
+    # Universal project-agnostic taste themes
+    if "plate" in texts and ("frame" in texts or "photograph" in texts or "locked" in texts or "preserve" in texts):
         themes.add("plate")
     if ("back" in texts and "camera" in texts) or "face_visible false" in texts:
         themes.add("back")
     if "3d" in texts or "blender" in texts or ("board" in texts and ("photo" in texts or "3d" in texts)):
         themes.add("photoreal")
+    # Project-declared themes from <project>/metaprompts/review.yaml
+    if project is not None:
+        for name, spec in metaprompts.review_themes_spec(project).items():
+            if not isinstance(spec, dict):
+                continue
+            kws = [str(k).lower() for k in (spec.get("keywords") or []) if str(k).strip()]
+            if any(k in texts for k in kws):
+                themes.add(str(spec.get("theme") or name))
     return themes
 
 
@@ -401,21 +433,13 @@ def _preserve_blocks(unit) -> dict[str, dict]:
     return {}
 
 
-def _green_mask_points(id_im) -> list[tuple[int, int]]:
-    pix = id_im.load()
-    w, h = id_im.size
-    pts = []
-    for y in range(h):
-        for x in range(w):
-            r, g, b = pix[x, y]
-            if r < 40 and g > 200 and b < 40:
-                pts.append((x, y))
-    return pts
+def _green_mask_points(id_im, color: str = "#00FF00", tol: int = 48) -> list[tuple[int, int]]:
+    return metaprompts.color_mask_points(id_im, color=color, tol=tol)
 
 
 def _masked_mad(a, b, pts: list[tuple[int, int]], ox: int = 0, oy: int = 0) -> float:
     """Mean RGB error of `a` (still) vs `b` (plate) inside the mask, after the same 0.85–1.18 exposure grade
-    preserve_locked_print applies. A warmer print of the locked plate is a match; a different photograph is not."""
+    preserve_locked_print applies."""
     if len(pts) < 64:
         return 999.0
     pa, pb = a.load(), b.load()
@@ -502,15 +526,18 @@ def _still_candidates(unit, *, latest_only: bool = True) -> list[Path]:
     return all_c
 
 
-def _take_candidates(unit) -> list[Path]:
+def _take_candidates(unit, *, latest_only: bool = True) -> list[Path]:
     out_dir = unit.folder / "takes"
     if not out_dir.is_dir():
         return []
     prefix = f"{unit.id}_{unit.data.get('take', {}).get('name', 's')}"
-    return sorted(
+    all_c = sorted(
         (p for p in out_dir.glob(f"{prefix}*.mp4") if p.stem[len(prefix):].isdigit()),
         key=lambda p: int(p.stem[len(prefix):]),
     )
+    if latest_only and len(all_c) > LATEST_BATCH:
+        return all_c[-LATEST_BATCH:]
+    return all_c
 
 
 def _check_preserve_source(p, unit, themes: set[str]) -> list[dict]:
@@ -533,16 +560,26 @@ def _check_preserve_source(p, unit, themes: set[str]) -> list[dict]:
                 "blocks_present": True,
                 "fix_hint": (
                     f"run cooker block {unit.shot} --passes grey,preview,id; bind still_preserve.start.id to "
-                    f"shots/{unit.shot}/blocking/{unit.id}_start_id.png (omit source); re-run cooker stills ≤4 seeds"
+                    f"shots/{unit.shot}/blocking/{unit.id}_start_id.png (omit source); verify on 1 seed"
                 ),
             })
         return findings
+    thr = metaprompts.review_thresholds(p, unit)
+    min_iou = float(thr.get("preserve_id_min_iou", PRESERVE_ID_MIN_IOU))
+    max_plate_mad = float(thr.get("plate_source_mad", PLATE_SOURCE_MAD))
+    # Optional default canon plate declared in metaprompts/review.yaml themes or review.yaml root
+    review_cfg = metaprompts.load_review_config(p)
+    theme_plate_canon = None
+    for spec in metaprompts.review_themes_spec(p).values():
+        if isinstance(spec, dict) and spec.get("default_canon_plate"):
+            theme_plate_canon = spec["default_canon_plate"]
+            break
     for state, block in blocks.items():
         id_rel, src_rel = block.get("id"), block.get("source")
         if not id_rel:
             continue
         id_path = p.root / id_rel
-        # 1. Reject _hold / _failed_gate / _void sources
+        color, tol = metaprompts.preserve_color(p, block, unit)
         if src_rel and (set(Path(src_rel).parts) & _BAD_PRESERVE_DIRS):
             findings.append({
                 "id": f"preserve_source_bad_dir_{state}",
@@ -556,41 +593,48 @@ def _check_preserve_source(p, unit, themes: set[str]) -> list[dict]:
                 "blocks_present": True,
                 "fix_hint": (
                     f"remove still_preserve.{state}.source (use board preview default) and bind id to "
-                    f"shots/{unit.shot}/blocking/{unit.id}_{state}_id.png; re-run cooker stills ≤4 seeds"
+                    f"shots/{unit.shot}/blocking/{unit.id}_{state}_id.png; verify on 1 seed"
                 ),
             })
-        # 2. Validate still_preserve.id against Blender's rendered <unit>_<state>_id.png when present
         blender_id = unit.folder / "blocking" / f"{unit.id}_{state}_id.png"
         if id_path.is_file() and blender_id.is_file() and id_path.resolve() != blender_id.resolve():
             try:
                 id_im = Image.open(id_path).convert("RGB")
                 ref_im = Image.open(blender_id).convert("RGB").resize(id_im.size, Image.NEAREST)
-                iou = _mask_iou(set(_green_mask_points(id_im)), set(_green_mask_points(ref_im)))
-                if iou < PRESERVE_ID_MIN_IOU:
+                iou = _mask_iou(
+                    set(metaprompts.color_mask_points(id_im, color=color, tol=tol)),
+                    set(metaprompts.color_mask_points(ref_im, color=color, tol=tol)),
+                )
+                if iou < min_iou:
                     findings.append({
                         "id": f"preserve_id_mismatch_{state}",
                         "status": "fail",
                         "objective": "still_preserve ID matte must match Blender's rendered id pass",
                         "evidence": [str(id_rel), p.rel(blender_id)],
                         "note": (
-                            f"still_preserve.{state}.id diverges from Blender id pass (IoU={iou:.2f}<{PRESERVE_ID_MIN_IOU}); "
+                            f"still_preserve.{state}.id diverges from Blender id pass (IoU={iou:.2f}<{min_iou}); "
                             "hand-drawn/misplaced mask causes floating double-frame artifacts"
                         ),
                         "blocks_present": True,
                         "fix_hint": (
                             f"set still_preserve.{state}.id to {p.rel(blender_id)} (and omit source to use board preview); "
-                            "re-run cooker stills ≤4 seeds"
+                            "verify on 1 seed"
                         ),
                     })
             except OSError:
                 pass
-        # 3. Validate explicit source matches locked canon plate
         if not src_rel:
             continue
         src_path = p.root / src_rel
         if not id_path.is_file() or not src_path.is_file():
             continue
-        canon_rel = block.get("canon") or p.config.get("default_plate_canon") or DEFAULT_PLATE_CANON
+        canon_rel = (
+            block.get("canon")
+            or p.config.get("default_plate_canon")
+            or review_cfg.get("default_plate_canon")
+            or theme_plate_canon
+            or DEFAULT_PLATE_CANON
+        )
         canon_path = (p.root / canon_rel) if canon_rel else None
         if not (need_plate and canon_path and canon_path.is_file()):
             continue
@@ -598,26 +642,26 @@ def _check_preserve_source(p, unit, themes: set[str]) -> list[dict]:
             id_im = Image.open(id_path).convert("RGB")
             src = Image.open(src_path).convert("RGB").resize(id_im.size, Image.LANCZOS)
             plate = Image.open(canon_path).convert("RGB")
-            pts = _green_mask_points(id_im)
+            pts = metaprompts.color_mask_points(id_im, color=color, tol=tol)
             if len(pts) < 64:
                 continue
             fitted = _fit_plate_into_mask(plate, id_im.size, pts)
             mad = _masked_mad(src, fitted, pts)
-            if mad > PLATE_SOURCE_MAD:
+            if mad > max_plate_mad:
                 findings.append({
                     "id": f"preserve_source_not_canon_{state}",
                     "status": "fail",
                     "objective": "still_preserve source must be the locked plate in frame",
                     "evidence": [str(src_rel), str(canon_rel)],
                     "note": (
-                        f"preserve source drifts from locked plate (mad={mad:.1f}>{PLATE_SOURCE_MAD}); "
+                        f"preserve source drifts from locked plate (mad={mad:.1f}>{max_plate_mad}); "
                         "omit source to use Blender board preview (or use locked plate) and re-run cooker stills — "
                         "never PIL-patch generated candidates to force a present"
                     ),
                     "blocks_present": True,
                     "fix_hint": (
                         f"use Blender id pass ({p.rel(blender_id)}) and omit still_preserve.{state}.source "
-                        "(board preview already carries the locked plate); then cooker stills ≤4 seeds"
+                        "(board preview already carries the locked plate); verify on 1 seed"
                     ),
                 })
         except OSError:
@@ -625,7 +669,7 @@ def _check_preserve_source(p, unit, themes: set[str]) -> list[dict]:
     return findings
 
 
-def _check_taste_card(unit, themes: set[str]) -> list[dict]:
+def _check_taste_card(unit, themes: set[str], project=None) -> list[dict]:
     findings = []
     if "back" in themes and unit.data.get("face_visible", True) is not False:
         findings.append({
@@ -635,27 +679,35 @@ def _check_taste_card(unit, themes: set[str]) -> list[dict]:
             "evidence": [],
             "note": "set face_visible false on the card before presenting",
             "blocks_present": True,
-            "fix_hint": "set face_visible: false; strengthen still.start back-to-camera; re-run ≤4 seeds",
+            "fix_hint": "set face_visible: false; strengthen still.start back-to-camera; verify on 1 seed",
         })
-    if "outfitter" in themes and not unit.data.get("still_refs"):
+    if project is not None:
         still_txt = " ".join(str(v) for v in (unit.data.get("still") or {}).values()).lower()
-        has_canon_rules = ("bronze arch" in still_txt or "two slim rails" in still_txt) and (
-            "concentric" in still_txt or "one thin" in still_txt or "one white ring" in still_txt
-            or "one glowing white ring" in still_txt or "one ring" in still_txt or "single" in still_txt
-        )
-        findings.append({
-            "id": "taste_outfitter_needs_refs",
-            "status": "unsure" if has_canon_rules else "fail",
-            "objective": "Outfitter/Arch taste: verify canon single bronze arch + one ring (no concentric rings)",
-            "evidence": [],
-            "note": (
-                "still_refs omitted intentionally; relying on C4 board + explicit canon Arch rules in still.start"
-                if has_canon_rules
-                else "point still_refs at an approved Arch still or specify canon Arch rules in still.start before presenting"
-            ),
-            "blocks_present": not has_canon_rules,
-            "fix_hint": "set still_refs to approved Arch still or specify canon bronze arch + forbid concentric rings in still.start; re-run ≤4 seeds",
-        })
+        for name, spec in metaprompts.review_themes_spec(project).items():
+            if not isinstance(spec, dict):
+                continue
+            theme_key = str(spec.get("theme") or name)
+            if theme_key not in themes:
+                continue
+            if spec.get("require_still_refs_or_prompt_groups") and not unit.data.get("still_refs"):
+                groups = spec.get("require_still_refs_or_prompt_groups") or []
+                has_canon_rules = bool(groups) and all(
+                    any(str(term).lower() in still_txt for term in grp)
+                    for grp in groups if isinstance(grp, list) and grp
+                )
+                findings.append({
+                    "id": f"taste_{name}_needs_refs",
+                    "status": "unsure" if has_canon_rules else "fail",
+                    "objective": str(spec.get("objective") or f"{name} taste check"),
+                    "evidence": [],
+                    "note": (
+                        str(spec.get("advisory_note") or "still_refs omitted; relying on board + explicit rules in still text")
+                        if has_canon_rules
+                        else str(spec.get("fail_note") or f"add still_refs or explicit {name} rules in still text before presenting")
+                    ),
+                    "blocks_present": not has_canon_rules,
+                    "fix_hint": str(spec.get("fix_hint") or f"add still_refs or explicit {name} rules in still text; verify on 1 seed"),
+                })
     return findings
 
 
@@ -680,17 +732,25 @@ def _unit_denoise(p, unit, state: str) -> float:
         return 1.0
 
 
-def _check_candidates_present(p, unit, themes: set[str] | None = None, only_files: list | None = None) -> tuple[list[dict], list[dict]]:
-    """Hard heuristics on stills before showing the director. Returns (findings, per_candidate).
-
-    only_files, when given, is this run's stills. Do not backfill with older seeds when some of the run voided.
-    """
+def _check_candidates_present(
+    p,
+    unit,
+    themes: set[str] | None = None,
+    only_files: list | None = None,
+    *,
+    require_vision: bool = True,
+) -> tuple[list[dict], list[dict]]:
+    """Hard heuristics on stills before vision. Candidates start unverified when vision is required."""
     from PIL import Image
     themes = themes or set()
     findings: list[dict] = []
     per: list[dict] = []
     if only_files is not None:
-        cands = [Path(f) for f in only_files if Path(f).is_file() and unit.owns(str(p.rel(Path(f))))]
+        cands = [
+            Path(f) for f in only_files
+            if Path(f).is_file() and Path(f).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+            and unit.owns(str(p.rel(Path(f))))
+        ]
     else:
         cands = _still_candidates(unit, latest_only=True)
     if not cands:
@@ -720,7 +780,14 @@ def _check_candidates_present(p, unit, themes: set[str] | None = None, only_file
         except Exception:
             face_scores = {}
 
-    # Preload preserve mattes (source defaults to that state's Blender board preview when omitted)
+    thr = metaprompts.review_thresholds(p, unit)
+    board_like_mad = float(thr.get("board_like_mad", BOARD_LIKE_MAD))
+    subject_proxy_mad = float(thr.get("subject_proxy_mad", SUBJECT_PROXY_MAD))
+    layout_corr_min = float(thr.get("layout_corr_min", LAYOUT_CORR_MIN))
+    preserve_match_mad = float(thr.get("preserve_match_mad", PRESERVE_MATCH_MAD))
+    preserve_seam_excess = float(thr.get("preserve_seam_excess", PRESERVE_SEAM_EXCESS))
+    preserve_seam_ratio = float(thr.get("preserve_seam_ratio", PRESERVE_SEAM_RATIO))
+
     preserve_map = {}
     for st, block in _preserve_blocks(unit).items():
         id_path = p.root / block["id"] if block.get("id") else None
@@ -731,14 +798,25 @@ def _check_candidates_present(p, unit, themes: set[str] | None = None, only_file
         )
         if id_path and id_path.is_file() and src_path.is_file():
             try:
-                preserve_map[st] = (id_path, Image.open(id_path).convert("RGB"), Image.open(src_path).convert("RGB"))
+                color, tol = metaprompts.preserve_color(p, block, unit)
+                preserve_map[st] = (
+                    id_path,
+                    Image.open(id_path).convert("RGB"),
+                    Image.open(src_path).convert("RGB"),
+                    color,
+                    tol,
+                )
             except OSError:
                 pass
 
-    showable = 0
+    initial_status = "unverified" if require_vision else "pass"
     for path in cands:
         st = _candidate_state(unit, path)
-        entry = {"file": p.rel(path), "state": st, "status": "pass", "issues": []}
+        entry = {"file": p.rel(path), "kind": "still", "state": st, "status": initial_status, "issues": []}
+        prov_ok, prov_msg = guards.check_provenance(p, unit, path, kind="stills")
+        if not prov_ok:
+            entry["status"] = "fail"
+            entry["issues"].append(prov_msg or "provenance check failed")
         st_board_path = unit.folder / "blocking" / f"{unit.id}_{st}_preview.png"
         cur_board_im = Image.open(st_board_path).convert("RGB") if st_board_path.is_file() else board_im
         cur_board_t = _rgb_thumb(st_board_path) if st_board_path.is_file() else board_t
@@ -749,23 +827,36 @@ def _check_candidates_present(p, unit, themes: set[str] | None = None, only_file
             tile_mad = _tile_median_mad(cur_board_im, still_im)
             eff_mad = min(mad, tile_mad)
             luma_r, _ = _luma_corr(cur_board_im, still_im)
-        except OSError:
-            mad, tile_mad, eff_mad, luma_r = 999.0, 999.0, 999.0, None
+        except OSError as e:
+            entry["status"] = "fail"
+            entry["issues"].append(f"unreadable still image ({e})")
+            mad, tile_mad, eff_mad, luma_r = 0.0, 0.0, 0.0, None
         entry["board_mad"] = round(mad, 2)
         entry["board_tile_mad"] = round(tile_mad, 2)
         if luma_r is not None:
             entry["layout_corr"] = round(luma_r, 3)
-        if eff_mad < BOARD_LIKE_MAD:
+        if still_im is not None and (tile_mad < board_like_mad or mad < board_like_mad):
             entry["status"] = "fail"
             entry["issues"].append(
-                f"still too similar to board (mad={mad:.1f}, tile_median={tile_mad:.1f}<{BOARD_LIKE_MAD}); "
+                f"still too similar to board (mad={mad:.1f}, tile_median={tile_mad:.1f}<{board_like_mad}); "
                 "looks unphotorealized / denoise too low"
             )
-        if luma_r is not None and luma_r < LAYOUT_CORR_MIN and _unit_denoise(p, unit, st) < 1.0:
+        if still_im is not None and unit.cast:
+            sbox = _subject_box_px(unit, cur_board_im.size, st)
+            if sbox is not None:
+                smad = _subject_region_mad(cur_board_im, still_im, sbox)
+                entry["subject_mad"] = round(smad, 2)
+                if smad < subject_proxy_mad:
+                    entry["status"] = "fail"
+                    entry["issues"].append(
+                        f"cast subject too similar to 3D board proxy (subject_mad={smad:.1f}<{subject_proxy_mad}); "
+                        "proxy silhouette/costume was not genuinely replaced — use cast reference or still_subject_pass"
+                    )
+        if luma_r is not None and luma_r < layout_corr_min and _unit_denoise(p, unit, st) < 1.0:
             entry["status"] = "fail"
             entry["issues"].append(
-                f"layout drifted sharply from board (layout_corr={luma_r:.2f}<{LAYOUT_CORR_MIN}); "
-                "possible extra arch/structure hallucination from still_refs"
+                f"layout drifted sharply from board (layout_corr={luma_r:.2f}<{layout_corr_min}); "
+                "possible layout/structure hallucination from still_refs"
             )
         if not face_ok:
             r = face_scores.get(str(path.resolve()), {})
@@ -776,45 +867,44 @@ def _check_candidates_present(p, unit, themes: set[str] | None = None, only_file
                 )
         pres = preserve_map.get(st) or (next(iter(preserve_map.values()), None) if len(preserve_map) == 1 else None)
         if pres is not None and still_im is not None:
-            _, id_raw, src_raw = pres
+            _, id_raw, src_raw, p_color, p_tol = pres
             try:
                 src_r = src_raw.resize(still_im.size, Image.LANCZOS)
                 id_r = id_raw.resize(still_im.size, Image.NEAREST)
-                pts = _green_mask_points(id_r)
+                pts = metaprompts.color_mask_points(id_r, color=p_color, tol=p_tol)
                 if len(pts) >= 64:
                     ox, oy, pm = _best_preserve_shift(still_im, src_r, pts)
                     entry["preserve_mad"] = round(pm, 2)
                     if ox or oy:
                         entry["preserve_shift"] = [ox, oy]
-                    if pm > PRESERVE_MATCH_MAD:
+                    if pm > preserve_match_mad:
                         entry["status"] = "fail"
                         entry["issues"].append(
-                            f"still_preserve region does not match source (mad={pm:.1f}>{PRESERVE_MATCH_MAD}); "
+                            f"still_preserve region does not match source (mad={pm:.1f}>{preserve_match_mad}); "
                             "print/frame unlocked — fix source or re-run stills through Cooker"
                         )
-                    seam = _preserve_seam(still_im, cur_board_im, id_r, ox=ox, oy=oy)
+                    seam = _preserve_seam(still_im, cur_board_im, id_r, ox=ox, oy=oy, color=p_color, tol=p_tol)
                     if seam is not None:
                         entry["preserve_seam"] = seam
-                        if seam["excess"] > PRESERVE_SEAM_EXCESS and seam["ratio"] > PRESERVE_SEAM_RATIO:
+                        if seam["excess"] > preserve_seam_excess and seam["ratio"] > preserve_seam_ratio:
                             entry["status"] = "fail"
                             entry["issues"].append(
                                 f"still_preserve perimeter shows floating/paste seam "
-                                f"(excess={seam['excess']}>{PRESERVE_SEAM_EXCESS}, ratio={seam['ratio']}x>{PRESERVE_SEAM_RATIO}x vs board); "
+                                f"(excess={seam['excess']}>{preserve_seam_excess}, ratio={seam['ratio']}x>{preserve_seam_ratio}x vs board); "
                                 "check still_preserve.id aligns with Blender id pass"
                             )
             except OSError:
                 pass
-        if entry["status"] == "pass":
-            showable += 1
         per.append(entry)
 
-    if showable == 0:
+    survivors = [e for e in per if e["status"] != "fail"]
+    if not survivors:
         findings.append({
             "id": "no_showable_stills",
             "status": "fail",
             "objective": "at least one still must clear hard present-gate checks",
             "evidence": [e["file"] for e in per],
-            "note": "hold junk; apply fix_hint then cooker stills ≤4 seeds — do not paste-patch candidates",
+            "note": "hold junk; diagnose root cause, apply fix_hint and verify on 1 seed — do not paste-patch candidates",
             "blocks_present": True,
             "fix_hint": _fix_hint_from_candidates(per, unit, themes),
         })
@@ -830,73 +920,269 @@ def _check_candidates_present(p, unit, themes: set[str] | None = None, only_file
     return findings, per
 
 
-def _fix_hint_from_candidates(per: list[dict], unit, themes: set[str] | None = None) -> str:
+def _take_strip_frames(p, unit, video: Path) -> list[Path]:
+    """Return the 5 strip frames (0..100%) for a take, extracting them via ffmpeg if missing."""
+    from . import takes as takes_mod
+    from .adapters import i2v, talk
+    work = video.parent / "_frames"
+    work.mkdir(parents=True, exist_ok=True)
+    expected = [work / f"{video.stem}_{int(f * 100):03d}.png" for f in takes_mod.STRIP]
+    if all(f.is_file() for f in expected):
+        return expected
+    t = unit.data.get("take") or {}
+    fps = p.config.get("fps", 24)
+    if unit.route == "talk" and t.get("audio") and (p.root / t["audio"]).is_file():
+        frames = talk.frames_for(p.root / t["audio"], fps)
+    else:
+        frames = int(t.get("frames") or i2v.frames_for(unit.data.get("duration", 2.0), fps))
+    return takes_mod.strip(video, work, frames, fps)
+
+
+def _make_take_strip_image(frame_paths: list[Path], cell_w: int = 384):
+    """Compose labeled horizontal strip (0% | 25% | 50% | 75% | 100%) for vision QC."""
+    from PIL import Image, ImageDraw
+    labels = ("0%", "25%", "50%", "75%", "100%")
+    cells = []
+    for fp in frame_paths:
+        im = Image.open(fp).convert("RGB")
+        h = max(1, int(im.height * cell_w / max(1, im.width)))
+        cells.append(im.resize((cell_w, h), Image.LANCZOS))
+    ch = max(c.height for c in cells)
+    gap = 6
+    strip = Image.new("RGB", (len(cells) * cell_w + (len(cells) - 1) * gap, ch + 26), (18, 18, 18))
+    d = ImageDraw.Draw(strip)
+    for i, c in enumerate(cells):
+        x = i * (cell_w + gap)
+        lbl = labels[i] if i < len(labels) else f"#{i}"
+        d.text((x + 6, 5), lbl, fill=(255, 220, 120))
+        strip.paste(c, (x, 24))
+    return strip
+
+
+def _check_takes_present(
+    p,
+    unit,
+    themes: set[str] | None = None,
+    only_files: list | None = None,
+    *,
+    require_vision: bool = True,
+) -> tuple[list[dict], list[dict]]:
+    """Deterministic checks on C7 takes via their 5 extracted strip frames before vision QC."""
+    from PIL import Image
     themes = themes or set()
-    issues = " ".join(i for e in per for i in e.get("issues") or [])
+    findings: list[dict] = []
+    per: list[dict] = []
+    if only_files is not None:
+        cands = [
+            Path(f) for f in only_files
+            if Path(f).is_file() and Path(f).suffix.lower() == ".mp4"
+            and unit.owns(str(p.rel(Path(f))))
+        ]
+    else:
+        cands = _take_candidates(unit, latest_only=True)
+    if not cands:
+        return findings, per
+
+    face_ok = unit.data.get("face_visible", True)
+    initial_status = "unverified" if require_vision else "pass"
+    for video in cands:
+        entry = {"file": p.rel(video), "kind": "take", "state": "take", "status": initial_status, "issues": []}
+        prov_ok, prov_msg = guards.check_provenance(p, unit, video, kind="takes")
+        if not prov_ok:
+            entry["status"] = "fail"
+            entry["issues"].append(prov_msg or "provenance check failed")
+        try:
+            frames = _take_strip_frames(p, unit, video)
+            entry["_strip_frames"] = [str(f) for f in frames]
+        except Exception as e:
+            entry["status"] = "fail"
+            entry["issues"].append(f"could not extract take frames for review ({e})")
+            per.append(entry)
+            continue
+
+        # Check every extracted frame for black/flat corruption
+        for fp in frames:
+            try:
+                if guards.blank_image(Image.open(fp)):
+                    entry["status"] = "fail"
+                    entry["issues"].append(f"take frame {fp.name} is black or flat")
+                    break
+            except OSError as e:
+                entry["status"] = "fail"
+                entry["issues"].append(f"unreadable take frame {fp.name} ({e})")
+                break
+
+        if not face_ok and entry["status"] != "fail":
+            try:
+                scores = faces.check(p, frames)
+                for fp in frames:
+                    r = scores.get(str(fp.resolve()), {})
+                    if r.get("sim") is not None and r.get("bbox") and float(r["sim"]) >= 0.35:
+                        entry["status"] = "fail"
+                        entry["issues"].append(
+                            f"face_visible false but take frame {fp.name} scored face likeness {r['sim']:.2f}"
+                        )
+                        break
+            except Exception:
+                pass
+        per.append(entry)
+
+    survivors = [e for e in per if e["status"] != "fail"]
+    if not survivors:
+        findings.append({
+            "id": "no_showable_takes",
+            "status": "fail",
+            "objective": "at least one take must clear hard present-gate checks",
+            "evidence": [e["file"] for e in per],
+            "note": "hold broken takes; diagnose and re-run on 1 seed",
+            "blocks_present": True,
+            "fix_hint": _fix_hint_from_candidates(per, unit, themes),
+        })
+    return findings, per
+
+
+def _fix_hint_from_candidates(per: list[dict], unit, themes: set[str] | None = None) -> str:
+    """Build fix_hint from the CURRENT batch's actual failing reasons first (never stale keyword noise)."""
+    themes = themes or set()
+    issues = " ".join(i for e in per for i in e.get("issues") or []).lower()
     bits = []
+    if "vision gate unavailable" in issues or "vision error" in issues or "vision unavailable" in issues:
+        bits.append(
+            "configure a working vision model (`cooker reviewer --provider ollama|openai|anthropic|gemini --model <name>`) "
+            "or start Ollama; the present gate fails closed without a vision verdict"
+        )
+    if "provenance" in issues or "outside cooker" in issues or "untracked candidate" in issues:
+        bits.append("re-run through Cooker (or record director manual handoff via `cooker resume`); never patch candidates outside Cooker")
+    if "second person" in issues or "two people" in issues or "two real people" in issues or ("prop" in issues and ("person" in issues or "shirt" in issues)):
+        bits.append(
+            "visual-input reference leakage (cast photo bleeding onto a secondary prop/figure): add a dedicated prop reference in "
+            "still_refs or isolate the subject via two-stage still_subject_pass; verify on 1 seed"
+        )
     if "seam" in issues or "still_preserve" in issues or "preserve" in issues:
         bits.append(
             f"render Blender id pass (cooker block {unit.shot} --passes grey,preview,id), bind still_preserve.id to "
-            f"blocking/{unit.id}_start_id.png and omit source; re-run cooker stills ≤4 seeds"
+            f"blocking/{unit.id}_start_id.png and omit source; verify on 1 seed"
         )
     if "layout drifted" in issues:
-        bits.append("remove conflicting cross-angle still_refs or tighten framing lock in still.start")
-    if "unphotorealized" in issues or "denoise" in issues or "photoreal" in themes:
-        bits.append("raise still_denoise toward 0.90-1.0; stills must read photographic")
-    if "facing camera" in issues or "face_visible" in issues or "back" in themes:
-        bits.append("keep face_visible false; back to camera, no face, no profile")
-    if unit.data.get("still_refs") or "outfitter" in themes:
-        bits.append("tighten still.start against still_refs (canon Arch); forbid concentric rings; re-run ≤4 seeds")
-    return "; ".join(bits) if bits else (
-        "record a C5 note with one diagnosis, then one card change and re-run ≤4 seeds"
-    )
+        bits.append("remove conflicting cross-angle still_refs or tighten framing lock in still.start; verify on 1 seed")
+    if "unphotorealized" in issues or "denoise" in issues or "3d" in issues or "photoreal" in issues:
+        bits.append("raise still_denoise toward 0.90-1.0 or check lighting/route; stills must read photographic")
+    if "subject_mad" in issues or "proxy silhouette" in issues or "vision likeness" in issues or "vision costume" in issues:
+        bits.append(
+            "character silhouette or costume drifted from locked cast ref / stayed stuck on 3D proxy: "
+            "enable two-stage still_subject_pass (with cast ref + masked crop) or check cast ref / LoRA strength; verify on 1 seed"
+        )
+    if "facing camera" in issues or "face_visible" in issues or "orientation" in issues:
+        bits.append("keep face_visible false with back-view reference only; verify on 1 seed")
+    if "continuity" in issues or "motion" in issues or "take frame" in issues:
+        bits.append("inspect take.start, take.prompt/negative, take.strength and cast video_lora; verify on 1 seed")
+    if "anatomy" in issues or "defect" in issues or "fit_to_show" in issues or "vision check" in issues or "artefact" in issues or "artifact" in issues:
+        bits.append(
+            "inspect the failed candidate at full resolution, classify cause (visual input/board vs route/params vs wording), "
+            "apply one targeted fix, and probe 1 seed"
+        )
+    if bits:
+        return "; ".join(bits)
+    return "inspect the failed candidate at full resolution, classify root cause, apply one change, and test 1 seed"
 
 
-def _fix_hint_from_taste(memory: list[dict]) -> str | None:
+def _fix_hint_from_taste(memory: list[dict], project=None) -> str | None:
     texts = " ".join(m.get("text", "") for m in memory if m.get("verdict") in ("note", "rejected")).lower()
     if not texts:
         return None
     hints = []
-    if "concentric" in texts or "outfitter" in texts or "twin-rail" in texts or "arch" in texts:
-        hints.append(
-            "lock Outfitter to twin bronze rails + one ring (still_refs to approved Arch still); forbid concentric rings"
-        )
-    if "iya" in texts or "abeokuta" in texts or "photograph" in texts or "plate" in texts:
-        hints.append(
-            "still_preserve source must be the locked canon plate; do not regenerate the print"
-        )
+    if project is not None:
+        for spec in metaprompts.review_themes_spec(project).values():
+            if not isinstance(spec, dict):
+                continue
+            kws = [str(k).lower() for k in (spec.get("keywords") or []) if str(k).strip()]
+            if any(k in texts for k in kws) and spec.get("fix_hint"):
+                hints.append(str(spec["fix_hint"]))
+    if "photograph" in texts or "plate" in texts:
+        hints.append("still_preserve source must be the locked canon plate; do not regenerate the print")
     if "back" in texts and "camera" in texts:
         hints.append("enforce back-to-camera (face_visible false + still text); hold front-facing seeds")
     if "3d" in texts or "board" in texts or "blender" in texts:
         hints.append("raise still_denoise; stills must read photographic, not Blender")
-    return "; ".join(hints) if hints else None
+    return "; ".join(dict.fromkeys(hints)) if hints else None
 
 
 def _vision_available(project) -> tuple[str, str] | None:
-    cfg = project.config.get("ollama") or {}
-    url = (cfg.get("url") or "http://127.0.0.1:11434").rstrip("/")
-    model = cfg.get("model")
-    if not model:
+    cfg = vision.resolve_config(project)
+    if not cfg:
         return None
-    return url, model
+    return cfg["url"], cfg["model"]
+
+
+_DEFAULT_VISION_AVAILABLE = _vision_available
+
+
+def _resolve_vision_cfg(
+    project,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    caller: str | None = None,
+    agent_vision: bool | None = None,
+) -> dict | None:
+    if provider is not None or model is not None or agent_vision is not None:
+        return vision.resolve_config(
+            project, provider=provider, model=model, caller=caller, agent_vision=agent_vision
+        )
+    cfg = vision.resolve_config(project, caller=caller)
+    if _vision_available is _DEFAULT_VISION_AVAILABLE:
+        return cfg
+    avail = _vision_available(project)
+    if not avail:
+        return None
+    if isinstance(avail, dict):
+        return avail
+    url, mdl = avail
+    if cfg:
+        if url != "agent://steering" and cfg.get("provider") != "agent" and (
+            cfg.get("url") != url or cfg.get("model") != mdl
+        ):
+            return {**cfg, "url": url, "model": mdl}
+        return cfg
+    if url == "agent://steering":
+        return {
+            "provider": "agent", "url": url, "model": mdl,
+            "api_key_env": None, "think": None, "timeout": 0, "mode": "agent",
+        }
+    return {
+        "provider": "ollama", "url": url, "model": mdl,
+        "api_key_env": None, "think": None, "timeout": 150,
+    }
+
+
+def _scene_context(unit, state: str = "start") -> str:
+    """Concise 1-2 line summary of intentional scene/props so Pass 2 doesn't misflag canon props as AI artefacts."""
+    bits = []
+    framing = " ".join(str(unit.data.get("framing") or "").split())
+    picture = " ".join(str(unit.data.get("picture") or unit.data.get("beat") or "").split())
+    if framing:
+        bits.append(f"Framing: {framing[:160]}")
+    elif picture:
+        bits.append(f"Shot: {picture[:160]}")
+    still_txt = " ".join(str((unit.data.get("still") or {}).get(state) or "").split())
+    if still_txt:
+        bits.append(f"Intended elements: {still_txt[:420]}")
+    if _preserve_blocks(unit):
+        bits.append("A locked canon framed photograph/artwork is intentionally placed on the wall/shelf.")
+    return "\n".join(bits)
 
 
 def _b64_image(im, max_side: int = 1024) -> str:
-    from PIL import Image
-    rgb = im.convert("RGB")
-    rgb.thumbnail((max_side, max_side), Image.LANCZOS)
-    buf = io.BytesIO()
-    rgb.save(buf, format="JPEG", quality=90)
-    return base64.b64encode(buf.getvalue()).decode()
+    return vision.b64_image(im, max_side=max_side)
 
 
-def _make_preserve_crop(board_path: Path, cand_path: Path, id_path: Path):
-    """Side-by-side zoomed crop around the #00FF00 preserve bbox (+80% margin) so seams/double frames are unmistakable."""
+def _make_preserve_crop(board_path: Path, cand_path: Path, id_path: Path, *, color: str = "#00FF00", tol: int = 48):
+    """Side-by-side zoomed crop around the color-keyed preserve bbox (+80% margin) so seams/double frames are unmistakable."""
     from PIL import Image, ImageDraw
     board = Image.open(board_path).convert("RGB")
     cand = Image.open(cand_path).convert("RGB").resize(board.size, Image.LANCZOS)
     idi = Image.open(id_path).convert("RGB").resize(board.size, Image.NEAREST)
-    pts = _green_mask_points(idi)
+    pts = metaprompts.color_mask_points(idi, color=color, tol=tol)
     if len(pts) < 64:
         return None
     w, h = board.size
@@ -921,6 +1207,195 @@ def _make_preserve_crop(board_path: Path, cand_path: Path, id_path: Path):
     return strip
 
 
+def _subject_pass_spec(unit, state: str) -> dict | None:
+    raw = unit.data.get("still_subject_pass")
+    if not isinstance(raw, dict):
+        return None
+    if state in raw and isinstance(raw[state], dict):
+        return raw[state]
+    if "default" in raw and isinstance(raw["default"], dict):
+        return raw["default"]
+    if any(k in raw for k in ("box", "crop", "cast_ref", "denoise", "prompt", "matte", "mask_mode", "stage1", "use_plate", "enabled")):
+        return raw
+    return None
+
+
+def _parse_box_px(box, size: tuple[int, int]) -> tuple[int, int, int, int] | None:
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        return None
+    try:
+        vals = [float(v) for v in box]
+    except (TypeError, ValueError):
+        return None
+    w, h = size
+    if all(0.0 <= v <= 1.0 for v in vals):
+        x0, y0, x1, y1 = int(round(vals[0] * w)), int(round(vals[1] * h)), int(round(vals[2] * w)), int(round(vals[3] * h))
+    else:
+        x0, y0, x1, y1 = int(round(vals[0])), int(round(vals[1])), int(round(vals[2])), int(round(vals[3]))
+    x0, y0 = max(0, min(w - 1, x0)), max(0, min(h - 1, y0))
+    x1, y1 = max(x0 + 1, min(w, x1)), max(y0 + 1, min(h, y1))
+    if (x1 - x0) < 16 or (y1 - y0) < 16:
+        return None
+    return (x0, y0, x1, y1)
+
+
+def _subject_box_px(unit, size: tuple[int, int], state: str = "start") -> tuple[int, int, int, int] | None:
+    """Resolve pixel bounding box of the cast subject from explicit still_subject_pass/still_subject_box or Blender matte."""
+    spec = _subject_pass_spec(unit, state)
+    if spec and spec.get("box"):
+        parsed = _parse_box_px(spec["box"], size)
+        if parsed is not None:
+            return parsed
+    if unit.data.get("still_subject_box"):
+        parsed = _parse_box_px(unit.data.get("still_subject_box"), size)
+        if parsed is not None:
+            return parsed
+    matte = unit.folder / "blocking" / f"{unit.id}_{state}_matte.png"
+    if not matte.is_file():
+        return None
+    from PIL import Image
+    try:
+        m = Image.open(matte).convert("L").resize(size, Image.NEAREST)
+    except OSError:
+        return None
+    w, h = size
+    mp = m.load()
+    x0, y0, x1, y1, hits = w, h, 0, 0, 0
+    for y in range(0, h, 2):
+        for x in range(0, w, 2):
+            if mp[x, y] > 128:
+                hits += 1
+                if x < x0: x0 = x
+                if y < y0: y0 = y
+                if x > x1: x1 = x
+                if y > y1: y1 = y
+    if hits < 64 or x1 <= x0 + 8 or y1 <= y0 + 8:
+        return None
+    return (x0, y0, min(w, x1 + 2), min(h, y1 + 2))
+
+
+def _subject_region_mad(board_im, still_im, box: tuple[int, int, int, int]) -> float:
+    """Low-frequency RGB MAD inside the cast subject bbox to distinguish real replacement from thin 3D proxy repaint."""
+    from PIL import Image
+    st = still_im.resize(board_im.size, Image.LANCZOS) if still_im.size != board_im.size else still_im
+    bc = board_im.crop(box).resize((48, 72), Image.BILINEAR)
+    sc = st.crop(box).resize((48, 72), Image.BILINEAR)
+    return _mad(bc, sc)
+
+
+def _make_subject_compare_strip(board_path: Path, cand_path: Path, cast_ref_path: Path, box: tuple[int, int, int, int]):
+    """Build a 1:1 side-by-side comparison strip: [LOCKED CAST REF | BOARD PROXY (3D) | CANDIDATE (1:1)]."""
+    from PIL import Image, ImageDraw
+    board = Image.open(board_path).convert("RGB")
+    cand = Image.open(cand_path).convert("RGB").resize(board.size, Image.LANCZOS)
+    ref = Image.open(cast_ref_path).convert("RGB")
+    w, h = board.size
+    x0, y0, x1, y1 = box
+    mx = max(16, int((x1 - x0) * 0.10))
+    my = max(12, int((y1 - y0) * 0.06))
+    pbox = (max(0, x0 - mx), max(0, y0 - my), min(w, x1 + mx), min(h, y1 + my))
+    cb = board.crop(pbox)
+    cc = cand.crop(pbox)
+    target_h = 512
+
+    def _fit_h(im):
+        nw = max(64, int(round(im.width * target_h / max(1, im.height))))
+        return im.resize((nw, target_h), Image.LANCZOS)
+
+    panels = [
+        ("LOCKED CAST REF", _fit_h(ref)),
+        ("BOARD PROXY (3D)", _fit_h(cb)),
+        ("CANDIDATE (1:1)", _fit_h(cc)),
+    ]
+    gap = 12
+    total_w = sum(im.width for _, im in panels) + gap * (len(panels) - 1)
+    strip = Image.new("RGB", (total_w, target_h + 32), (18, 18, 18))
+    d = ImageDraw.Draw(strip)
+    x = 0
+    for label, im in panels:
+        d.text((x + 8, 8), label, fill=(255, 225, 130))
+        strip.paste(im, (x, 32))
+        x += im.width + gap
+    return strip
+
+
+def _has_cast_ref_check(p, unit) -> bool:
+    """True when the shot has cast members and at least one locked cast reference on disk."""
+    return bool(unit.cast) and bool(_cast_look_ref_paths(p, unit))
+
+
+def _vision_yes_no(vcfg: dict, candidate: Path, question: str, keep_alive) -> tuple[bool | None, str]:
+    """One literal yes/no question about the candidate alone."""
+    from PIL import Image
+    prompt = (
+        "Look at the image and answer literally from what you see. Return ONLY JSON: "
+        '{"note": "describe what you see that decides the answer", "answer": true/false}\n'
+        f"Question: {question}"
+    )
+    try:
+        parsed = vision.chat_json(
+            vcfg, prompt, [_b64_image(Image.open(candidate), max_side=1280)],
+            keep_alive=keep_alive, urlopen=urllib.request.urlopen,
+        )
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError, RuntimeError) as e:
+        return None, f"vision error: {e}"
+    answer = parsed.get("answer") if isinstance(parsed, dict) else None
+    return (answer if isinstance(answer, bool) else None), str((parsed or {}).get("note") or "")[:200]
+
+
+def _vision_quality_audit(
+    vcfg: dict,
+    candidate: Path,
+    face_visible: bool,
+    keep_alive,
+    *,
+    scene_context: str = "",
+    rubric_notes: list[str] | None = None,
+) -> tuple[dict | None, str | None]:
+    """Standalone general-defect & anatomy audit on the candidate alone (no 3D board anchor)."""
+    from PIL import Image
+    ctx_block = (
+        "Intended scene context (do NOT flag intentional scripted props or set pieces as defects merely for existing; "
+        "DO flag them if they look plastic/CG-rendered, malformed, mutated into an unintended person, disconnected/broken, "
+        "or badly composited):\n"
+        f"{scene_context}\n"
+        if scene_context else ""
+    )
+    rubric_block = (
+        "Project rubric notes:\n" + "\n".join(f"- {n}" for n in (rubric_notes or [])) + "\n"
+        if rubric_notes else ""
+    )
+    prompt = (
+        "You are a strict film quality-control supervisor inspecting ONE AI-generated film still for defects.\n"
+        "Inspect the ENTIRE image carefully before setting any boolean. Be strict: if a film director would reject "
+        "this frame because something looks off, malformed, plastic/CG, or AI-artifacted, fail it.\n"
+        + ctx_block
+        + rubric_block
+        + ("The main subject should have their back to camera (no readable face).\n" if not face_visible else "")
+        + "Check:\n"
+        "1. Anatomy & figures: hands, fingers, wrists, arms, legs, feet, posture, proportions, extra/missing limbs, duplicated or fused people.\n"
+        "2. Faces & surfaces: melted, warped, cross-eyed, or uncanny faces (if visible); plastic/CG skin, hair, room surfaces, or cloth; props or figures mutating into unintended people.\n"
+        "3. Objects & artefacts: garbled or melted props, broken perspective or architecture, floating/disconnected parts, double frames, unintended text/watermarks, seams, smudges, or anything visibly off.\n"
+        "Return ONLY JSON with these exact keys:\n"
+        '{"anatomy_note": "describe hands, fingers, limbs, legs, feet, proportions, and figure count", '
+        '"anatomy_ok": true/false, '
+        '"face_subject_note": "describe faces (if visible), skin/hair/cloth photographic realism, and any prop/figure anomalies", '
+        '"face_subject_ok": true/false, '
+        '"objects_artifacts_note": "describe props, architecture, frames, and any glitches or things that look off", '
+        '"objects_artifacts_ok": true/false, '
+        '"general_defects": ["concise list of real visible defects; [] ONLY if genuinely clean"], '
+        '"fit_to_show": true/false}'
+    )
+    try:
+        parsed = vision.chat_json(
+            vcfg, prompt, [_b64_image(Image.open(candidate), max_side=1280)],
+            keep_alive=keep_alive, urlopen=urllib.request.urlopen,
+        )
+        return parsed, None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError, RuntimeError) as e:
+        return None, str(e)
+
+
 def _vision_check_candidate(
     project,
     unit,
@@ -933,100 +1408,292 @@ def _vision_check_candidate(
     preserve_id: Path | None = None,
     ref_path: Path | None = None,
     keep_alive: str | int = "30s",
+    vcfg: dict | None = None,
+    open_notes: list[dict] | None = None,
 ) -> tuple[bool | None, list[str], dict]:
-    """Atomic cropped vision checklist on one candidate. Returns (passed|None, fail_reasons, details)."""
+    """Multi-pass vision QC on one still candidate:
+    1) Board/continuity checklist + open director flags + defects
+    2) Standalone anatomy/face/objects/artefacts audit on the candidate alone
+    3) Shot-card literal yes/no `still_checks`
+    Any listed defect or failed/unanswered check blocks the candidate (fail closed).
+    """
     from PIL import Image
-    avail = _vision_available(project)
-    if not avail:
-        return None, [], {"error": "ollama not configured"}
-    url, model = avail
+    cfg = vcfg or _resolve_vision_cfg(project)
+    if not cfg:
+        return None, [], {"error": "no vision model configured"}
     face_visible = unit.data.get("face_visible", True) is not False
+    notes_list = open_notes if open_notes is not None else preflight.open_director_notes(project, unit, checkpoint="C5")
+    has_open_notes = bool(notes_list)
+    still_checks = unit.data.get("still_checks") or []
+    cast_refs = _cast_look_ref_paths(project, unit)
+    has_cast_ref = bool(unit.cast) and bool(cast_refs)
+    call1_ka: str | int = "30s"
+    call2_ka: str | int = "30s" if still_checks else keep_alive
+
     try:
-        imgs = [_b64_image(Image.open(board)), _b64_image(Image.open(candidate))]
+        board_im = Image.open(board)
+        imgs = [_b64_image(board_im), _b64_image(Image.open(candidate))]
         img_desc = [
             "IMAGE 1 = raw 3D Blender blocking board (rough stand-in props/costumes are intentionally replaced per Shot Rules).",
             "IMAGE 2 = AI-generated photographic still candidate.",
         ]
         has_crop = False
         if preserve_id and preserve_id.is_file():
-            crop = _make_preserve_crop(board, candidate, preserve_id)
+            p_block = _preserve_blocks(unit).get(entry.get("state") or "start")
+            p_color, p_tol = metaprompts.preserve_color(project, p_block, unit)
+            crop = _make_preserve_crop(board, candidate, preserve_id, color=p_color, tol=p_tol)
             if crop is not None:
                 imgs.append(_b64_image(crop, max_side=1024))
                 img_desc.append(
-                    f"IMAGE {len(imgs)} = zoomed side-by-side crop around the framed wall photograph "
+                    f"IMAGE {len(imgs)} = zoomed side-by-side crop around the preserved print/frame region "
                     "(left=BOARD, right=CANDIDATE)."
                 )
                 has_crop = True
+        if has_cast_ref:
+            sbox = _subject_box_px(unit, board_im.size, entry.get("state") or "start")
+            if sbox is not None:
+                sstrip = _make_subject_compare_strip(board, candidate, cast_refs[0], sbox)
+                imgs.append(_b64_image(sstrip, max_side=1400))
+                img_desc.append(
+                    f"IMAGE {len(imgs)} = 1:1 side-by-side character comparison strip: "
+                    "left=LOCKED CAST REF, middle=3D BOARD PROXY, right=CANDIDATE 1:1 crop."
+                )
+            else:
+                imgs.append(_b64_image(Image.open(cast_refs[0]), max_side=768))
+                img_desc.append(f"IMAGE {len(imgs)} = LOCKED CAST REF (target character likeness and exact costume).")
         if ref_path and ref_path.is_file():
             imgs.append(_b64_image(Image.open(ref_path), max_side=768))
             img_desc.append(f"IMAGE {len(imgs)} = locked reference look for key props/set.")
         rule_txt = "\n".join(f"- {r}" for r in rules[:10]) or "- follow board camera/framing and shot card"
+        notes_txt = ""
+        if has_open_notes:
+            notes_txt = (
+                "Director's open flags (EVERY flag must be resolved in IMAGE 2, or set director_notes_ok=false):\n"
+                + "\n".join(f"- [{n.get('verdict')}] {n['note']}" for n in notes_list[-5:])
+                + "\n"
+            )
+        cast_schema_extra = (
+            '"character_likeness_note": "compare CANDIDATE 1:1 directly against LOCKED CAST REF (and check it did NOT keep the 3D BOARD PROXY silhouette): head shape, hair crop/texture, neck/shoulder build, skin tone, face/profile", '
+            '"character_likeness_ok": true/false, '
+            '"costume_match_note": "compare CANDIDATE garment directly against LOCKED CAST REF: neckline, sleeve length and roll, fabric weave/drape, back yoke/pleats, hem cut, and trousers", '
+            '"costume_match_ok": true/false, '
+            if has_cast_ref else ""
+        )
+        cast_guidance = (
+            "CRITICAL CAST CHECK: Compare the character directly against LOCKED CAST REF. "
+            "Fail character_likeness_ok if head/hair silhouette, neck, shoulder build, or profile still resembles the 3D BOARD PROXY or a different person instead of LOCKED CAST REF. "
+            "Fail costume_match_ok if sleeve length/roll, shirt cut/drape/hem, fabric weave, or garment details do not match LOCKED CAST REF.\n"
+            if has_cast_ref else ""
+        )
+        rubric_notes = metaprompts.vision_rubric_notes(project, unit)
+        rubric_txt = (
+            "Project rubric notes:\n" + "\n".join(f"- {n}" for n in rubric_notes) + "\n"
+            if rubric_notes else ""
+        )
         prompt = (
             "You are Cooker's strict film continuity QC inspector. Describe what you literally see before setting each boolean.\n"
             + "\n".join(img_desc) + "\n"
             + "Shot Rules:\n" + rule_txt + "\n"
+            + rubric_txt
+            + notes_txt
             + ("CRITICAL: The subject must have their BACK to the camera — face NOT visible.\n" if not face_visible else "")
-            + "Only fail costume_props_ok if IMAGE 2 violates the Shot Rules or invents defects (e.g. mannequin wearing the "
-              "woman's shirt, extra people, double arches, concentric rings, wrong prop shape).\n"
+            + cast_guidance
+            + "Fail costume_props_ok if IMAGE 2 violates the Shot Rules or invents defects (e.g. prop/figure mutated into "
+              "an unintended person or wearing the wrong clothes, extra people, duplicated set pieces, wrong prop shape).\n"
+            + "List ONLY genuine defects that would make a director reject IMAGE 2 in `defects` (empty list [] if clean).\n"
             + "Return ONLY JSON with these exact keys:\n"
             '{"orientation_note": "describe which way the subject faces in IMAGE 2", '
             '"orientation_ok": true/false, '
-            '"costume_props_note": "describe subject clothes, mannequin/props, and background architecture vs Shot Rules", '
+            + cast_schema_extra
+            + '"costume_props_note": "describe subject clothes, props/set dressing, and background architecture vs Shot Rules", '
             '"costume_props_ok": true/false, '
-            '"preserve_seam_note": "inspect the framed wall photograph / zoomed crop. A slightly warmer grade of the SAME print is correct, not a defect. Fail only for a second or ghost frame, a floating box, a hard cut-out border, or a different photograph than the board.", '
+            '"preserve_seam_note": "inspect the preserved graphic/framed print crop. A slightly warmer grade of the SAME print is correct. Fail for a second/ghost frame, floating box, cut-out border, or different artwork.", '
             '"preserve_seam_ok": true/false, '
-            '"photoreal_note": "Compared to the raw 3D Blender board in IMAGE 1, has IMAGE 2 clearly converted the person, cloth, and room into a photographic film still (true), or does it still look mostly like the raw 3D Blender viewport render with plastic surfaces (false)?", '
+            '"photoreal_note": "Compared to IMAGE 1, has IMAGE 2 clearly converted the person, cloth, and room into a photographic 35mm film still (true), or does it still look like a 3D render or plastic surfaces (false)?", '
             '"photoreal_ok": true/false, '
-            '"defects": ["concise list of any defects observed"]}'
+            '"director_notes_note": "check IMAGE 2 against the director open flags above (or n/a if none)", '
+            '"director_notes_ok": true/false, '
+            '"defects": ["concise list of any real defects observed; [] if none"]}'
         )
-        body = json.dumps({
-            "model": model,
-            "stream": False,
-            "format": "json",
-            "think": False,
-            "keep_alive": keep_alive,
-            "messages": [{"role": "user", "content": prompt, "images": imgs}],
-        }).encode()
-        req = urllib.request.Request(
-            f"{url}/api/chat", data=body, headers={"Content-Type": "application/json"}, method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=150) as resp:
-            data = json.loads(resp.read().decode())
-        content = (data.get("message") or {}).get("content") or "{}"
-        parsed = json.loads(content)
-        if not isinstance(parsed, dict):
-            return None, [], {"error": "non-dict vision json"}
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError) as e:
-        return None, [], {"error": str(e)}
+        parsed = vision.chat_json(cfg, prompt, imgs, keep_alive=call1_ka, urlopen=urllib.request.urlopen)
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError, RuntimeError) as e:
+        return None, [], {"error": str(e), "provider": cfg["provider"], "model": cfg["model"]}
 
     reasons: list[str] = []
     check_orientation = (not face_visible) or ("back" in themes) or bool(unit.cast)
     check_preserve = has_crop or ("plate" in themes) or bool(_preserve_blocks(unit))
-    check_photoreal = ("photoreal" in themes) or (float(entry.get("board_mad", 999.0)) < 24.0)
 
-    if check_orientation and parsed.get("orientation_ok") is False:
-        reasons.append(f"vision orientation: {parsed.get('orientation_note') or 'wrong orientation'}")
-    if parsed.get("costume_props_ok") is False:
+    if check_orientation and parsed.get("orientation_ok") is not True:
+        reasons.append(f"vision orientation: {parsed.get('orientation_note') or 'wrong or unverified orientation'}")
+    if has_cast_ref and parsed.get("character_likeness_ok") is not True:
+        reasons.append(
+            f"vision likeness: {parsed.get('character_likeness_note') or 'character silhouette/profile does not match locked cast ref'}"
+        )
+    if has_cast_ref and parsed.get("costume_match_ok") is not True:
+        reasons.append(
+            f"vision costume: {parsed.get('costume_match_note') or 'costume cut/sleeves/fabric do not match locked cast ref'}"
+        )
+    if parsed.get("costume_props_ok") is not True:
         reasons.append(f"vision costume/props: {parsed.get('costume_props_note') or 'prop/costume defect'}")
-    if check_preserve and parsed.get("preserve_seam_ok") is False:
+    if check_preserve and parsed.get("preserve_seam_ok") is not True:
         reasons.append(f"vision preserve/seam: {parsed.get('preserve_seam_note') or 'floating/corrupted print'}")
-    if check_photoreal and parsed.get("photoreal_ok") is False:
-        reasons.append(f"vision photoreal: {parsed.get('photoreal_note') or 'still reads as 3D board'}")
+    # Photorealism is ALWAYS checked (never bypassed on board_mad >= 24)
+    if parsed.get("photoreal_ok") is not True:
+        reasons.append(f"vision photoreal: {parsed.get('photoreal_note') or 'still reads as 3D/plastic'}")
+    if has_open_notes and parsed.get("director_notes_ok") is False:
+        reasons.append(f"vision director flag: {parsed.get('director_notes_note') or 'open director objection unresolved'}")
+
+    defects = _clean_defects(parsed.get("defects"))
+    for d in defects:
+        reasons.append(f"vision defect: {d}")
+
+    # Pass 2: standalone general quality, anatomy & artefact audit on candidate alone (with brief scene context)
+    quality, q_err = _vision_quality_audit(
+        cfg, candidate, face_visible, call2_ka,
+        scene_context=_scene_context(unit, entry.get("state") or "start"),
+        rubric_notes=rubric_notes,
+    )
+    general_defects: list[str] = []
+    if quality is None:
+        return None, [], {"error": f"quality audit failed: {q_err}", "provider": cfg["provider"], "model": cfg["model"]}
+    if quality.get("anatomy_ok") is not True:
+        reasons.append(f"vision anatomy: {quality.get('anatomy_note') or 'anatomy/limb/proportion defect'}")
+    if quality.get("face_subject_ok") is not True:
+        reasons.append(f"vision face/subject: {quality.get('face_subject_note') or 'face/skin/subject defect'}")
+    if quality.get("objects_artifacts_ok") is not True:
+        reasons.append(f"vision artefacts: {quality.get('objects_artifacts_note') or 'garbled object or visual artefact'}")
+    if quality.get("fit_to_show") is not True:
+        reasons.append("vision general QC: marked not fit_to_show")
+    general_defects = _clean_defects(quality.get("general_defects"))
+    for d in general_defects:
+        reasons.append(f"vision defect: {d}")
+
+    # Pass 3: per-shot literal yes/no checks (fail closed on unanswered/None)
+    answers = []
+    for idx, check in enumerate(still_checks):
+        ka = keep_alive if idx == len(still_checks) - 1 else "30s"
+        answer, note = _vision_yes_no(cfg, candidate, check["ask"], ka)
+        answers.append({"ask": check["ask"], "answer": answer, "note": note})
+        if answer is None:
+            reasons.append(f"vision check unanswered (fail closed): {check['ask']} ({note})")
+        elif answer != bool(check.get("expect", True)):
+            reasons.append(f"vision check: {check['ask']} -> {answer} ({note})")
 
     passed = len(reasons) == 0
     details = {
         "status": "pass" if passed else "fail",
+        "provider": cfg["provider"],
+        "model": cfg["model"],
         "orientation_ok": parsed.get("orientation_ok"),
+        "character_likeness_ok": parsed.get("character_likeness_ok") if has_cast_ref else None,
+        "costume_match_ok": parsed.get("costume_match_ok") if has_cast_ref else None,
         "costume_props_ok": parsed.get("costume_props_ok"),
         "preserve_seam_ok": parsed.get("preserve_seam_ok"),
         "photoreal_ok": parsed.get("photoreal_ok"),
-        "defects": parsed.get("defects") if isinstance(parsed.get("defects"), list) else [],
+        "director_notes_ok": parsed.get("director_notes_ok") if has_open_notes else None,
+        "anatomy_ok": quality.get("anatomy_ok"),
+        "face_subject_ok": quality.get("face_subject_ok"),
+        "objects_artifacts_ok": quality.get("objects_artifacts_ok"),
+        "fit_to_show": quality.get("fit_to_show"),
+        "checks": answers,
+        "defects": defects + [d for d in general_defects if d not in defects],
+    }
+    return passed, reasons, details
+
+
+def _vision_check_take(
+    project,
+    unit,
+    entry: dict,
+    *,
+    keep_alive: str | int = "30s",
+    vcfg: dict | None = None,
+    open_notes: list[dict] | None = None,
+) -> tuple[bool | None, list[str], dict]:
+    """Vision QC on a C7 video take via its 5-frame strip (0..100%) compared to take.start."""
+    from PIL import Image
+    cfg = vcfg or _resolve_vision_cfg(project)
+    if not cfg:
+        return None, [], {"error": "no vision model configured"}
+    frame_paths = [Path(f) for f in (entry.get("_strip_frames") or []) if Path(f).is_file()]
+    if not frame_paths:
+        return False, ["no strip frames available for take vision QC"], {"status": "fail"}
+
+    t = unit.data.get("take") or {}
+    start_rel = t.get("start")
+    start_path = (project.root / start_rel) if start_rel else None
+    face_visible = unit.data.get("face_visible", True) is not False
+    notes_list = open_notes if open_notes is not None else preflight.open_director_notes(project, unit, checkpoint="C7")
+
+    try:
+        strip_im = _make_take_strip_image(frame_paths)
+        imgs = []
+        desc = []
+        if start_path and start_path.is_file():
+            imgs.append(_b64_image(Image.open(start_path), max_side=1024))
+            desc.append("IMAGE 1 = approved C5 start still (reference for identity, costume, props, and lighting).")
+        imgs.append(_b64_image(strip_im, max_side=1600))
+        desc.append(f"IMAGE {len(imgs)} = 5 frames sampled across the video take at 0%, 25%, 50%, 75%, and 100%.")
+        notes_txt = ""
+        if notes_list:
+            notes_txt = (
+                "Director's open flags (MUST be resolved):\n"
+                + "\n".join(f"- [{n.get('verdict')}] {n['note']}" for n in notes_list[-5:])
+                + "\n"
+            )
+        prompt = (
+            "You are Cooker's strict video take QC supervisor. Inspect all 5 frames in the strip carefully.\n"
+            + "\n".join(desc) + "\n"
+            + f"Take prompt: {' '.join(str(t.get('prompt') or '').split())[:500]}\n"
+            + (f"Forbidden (negative): {' '.join(str(t.get('negative') or '').split())[:300]}\n" if t.get("negative") else "")
+            + notes_txt
+            + ("CRITICAL: Subject must stay BACK to camera — never turning to show a face.\n" if not face_visible else "")
+            + "Fail if ANY frame has morphing/melting, warped/extra limbs or hands, broken props/set pieces, "
+              "identity/costume drift from start still, forbidden camera movement (e.g. push-in/zoom/pan when static), "
+              "or anything visibly off.\n"
+            + "Return ONLY JSON with these exact keys:\n"
+            '{"continuity_note": "compare 0%..100% to start still for identity, wardrobe, props, and lighting continuity", '
+            '"continuity_ok": true/false, '
+            '"motion_camera_note": "describe motion/focus/camera across 0%..100% vs prompt and negative", '
+            '"motion_camera_ok": true/false, '
+            '"anatomy_quality_note": "describe hands, limbs, legs, faces, and objects across all 5 frames", '
+            '"anatomy_quality_ok": true/false, '
+            '"defects": ["concise list of real visible defects; [] ONLY if genuinely clean"], '
+            '"fit_to_show": true/false}'
+        )
+        parsed = vision.chat_json(cfg, prompt, imgs, keep_alive=keep_alive, urlopen=urllib.request.urlopen)
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError, RuntimeError) as e:
+        return None, [], {"error": str(e), "provider": cfg["provider"], "model": cfg["model"]}
+
+    reasons: list[str] = []
+    if parsed.get("continuity_ok") is not True:
+        reasons.append(f"take continuity: {parsed.get('continuity_note') or 'drift/morph from start frame'}")
+    if parsed.get("motion_camera_ok") is not True:
+        reasons.append(f"take motion/camera: {parsed.get('motion_camera_note') or 'unwanted motion or missed beat'}")
+    if parsed.get("anatomy_quality_ok") is not True:
+        reasons.append(f"take anatomy/quality: {parsed.get('anatomy_quality_note') or 'anatomy or artefact defect'}")
+    if parsed.get("fit_to_show") is not True:
+        reasons.append("take general QC: marked not fit_to_show")
+    defects = _clean_defects(parsed.get("defects"))
+    for d in defects:
+        reasons.append(f"take defect: {d}")
+
+    passed = len(reasons) == 0
+    details = {
+        "status": "pass" if passed else "fail",
+        "provider": cfg["provider"],
+        "model": cfg["model"],
+        "continuity_ok": parsed.get("continuity_ok"),
+        "motion_camera_ok": parsed.get("motion_camera_ok"),
+        "anatomy_quality_ok": parsed.get("anatomy_quality_ok"),
+        "fit_to_show": parsed.get("fit_to_show"),
+        "defects": defects,
     }
     return passed, reasons, details
 
 
 def _vision_check(project, board: Path, candidate: Path, rules: list[str]) -> dict | None:
-    """Backward-compatible single-image vision wrapper."""
+    """Backward-compatible single-image vision wrapper (fail closed)."""
     from .shots import Unit
     dummy = Unit(id=candidate.stem.split("_")[0], shot=candidate.stem.split("_")[0], scene="0",
                  route="i2v", folder=board.parent.parent, data={})
@@ -1036,11 +1703,11 @@ def _vision_check(project, board: Path, candidate: Path, rules: list[str]) -> di
     if passed is None:
         return {
             "id": "vision_unavailable",
-            "status": "unsure",
+            "status": "fail",
             "objective": "vision present-gate vs board + taste rules",
             "evidence": [],
-            "note": f"vision skipped ({details.get('error', 'unavailable')})",
-            "blocks_present": False,
+            "note": f"vision unavailable ({details.get('error', 'unavailable')}); failing closed",
+            "blocks_present": True,
         }
     status = "pass" if passed else "fail"
     return {
@@ -1065,93 +1732,684 @@ def _first_ref_path(p, unit, state: str) -> Path | None:
     return None
 
 
-def _present_findings(p, units, memory: list[dict], use_vision: bool, only_files: list | None = None) -> tuple[list[dict], list[dict], str | None]:
+def _cast_look_ref_paths(p, unit) -> list[Path]:
+    """Return cast reference plates for visual inspection (even when cast_ref: false omitted Picture 2)."""
+    out: list[Path] = []
+    face_visible = unit.data.get("face_visible", True) is not False
+    costume = unit.data.get("costume", unit.parent.get("costume"))
+    cast_cfg = p.config.get("cast") or {}
+    for who in unit.cast:
+        c = cast_cfg.get(who) or {}
+        refs = c.get("references") or []
+        picked = []
+        if isinstance(refs, dict):
+            if face_visible:
+                key = unit.data.get("cast_ref") if isinstance(unit.data.get("cast_ref"), str) else costume
+                val = refs.get(key) or refs.get(costume) or refs.get("default")
+            else:
+                key = unit.data.get("cast_ref") if isinstance(unit.data.get("cast_ref"), str) else "back"
+                val = refs.get(key) or refs.get("back")
+            if val:
+                picked = [val] if isinstance(val, str) else list(val)
+        elif refs:
+            picked = [refs] if isinstance(refs, str) else list(refs)
+        for r in picked:
+            fp = p.root / r
+            if fp.is_file() and fp not in out:
+                out.append(fp)
+    return out
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verdict_store_path(p, shot: str) -> Path:
+    return p.root / ".media-cooker" / "reviews" / f"{shot}_agent_verdicts.json"
+
+
+def _load_agent_verdicts(p, shot: str) -> dict:
+    path = _verdict_store_path(p, shot)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_agent_verdicts(p, shot: str, data: dict) -> Path:
+    path = _verdict_store_path(p, shot)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return path
+
+
+def _inspect_dir(p, shot: str) -> Path:
+    d = p.root / ".media-cooker" / "reviews" / "_inspect" / shot
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _build_still_inspection_packet(
+    p,
+    unit,
+    board: Path,
+    candidate: Path,
+    *,
+    state: str,
+    preserve_id: Path | None,
+    ref_path: Path | None,
+    rules: list[str],
+    open_notes: list[dict],
+) -> dict:
+    images = [
+        {"role": "board", "path": p.rel(board), "abs_path": str(board.resolve())},
+        {"role": "candidate", "path": p.rel(candidate), "abs_path": str(candidate.resolve())},
+    ]
+    has_preserve = False
+    if preserve_id and preserve_id.is_file():
+        p_block = _preserve_blocks(unit).get(state)
+        p_color, p_tol = metaprompts.preserve_color(p, p_block, unit)
+        crop = _make_preserve_crop(board, candidate, preserve_id, color=p_color, tol=p_tol)
+        if crop is not None:
+            crop_path = _inspect_dir(p, unit.shot) / f"{candidate.stem}_preserve_crop.png"
+            crop.save(crop_path)
+            images.append({"role": "preserve_crop", "path": p.rel(crop_path), "abs_path": str(crop_path.resolve())})
+            has_preserve = True
+    if ref_path and ref_path.is_file():
+        images.append({"role": "still_ref", "path": p.rel(ref_path), "abs_path": str(ref_path.resolve())})
+    cast_refs = _cast_look_ref_paths(p, unit)
+    has_cast_ref = bool(unit.cast) and bool(cast_refs)
+    if has_cast_ref:
+        from PIL import Image
+        try:
+            with Image.open(board) as _bim:
+                b_size = _bim.size
+        except OSError:
+            b_size = None
+        sbox = _subject_box_px(unit, b_size, state) if b_size else None
+        if sbox is not None:
+            sstrip = _make_subject_compare_strip(board, candidate, cast_refs[0], sbox)
+            strip_path = _inspect_dir(p, unit.shot) / f"{candidate.stem}_subject_compare.png"
+            sstrip.save(strip_path)
+            images.append({
+                "role": "subject_compare",
+                "path": p.rel(strip_path),
+                "abs_path": str(strip_path.resolve()),
+            })
+    for cref in cast_refs:
+        if all(im["abs_path"] != str(cref.resolve()) for im in images):
+            images.append({"role": "cast_ref_look", "path": p.rel(cref), "abs_path": str(cref.resolve())})
+
+    still_checks = unit.data.get("still_checks") or []
+    schema: dict = {
+        "file": p.rel(candidate),
+        "orientation_note": "<describe which way the subject faces>",
+        "orientation_ok": True,
+    }
+    if has_cast_ref:
+        schema["character_likeness_note"] = (
+            "<compare CANDIDATE 1:1 in subject_compare directly against LOCKED CAST REF and verify it did NOT keep "
+            "the 3D BOARD PROXY silhouette: head shape, hair crop/texture, neck/shoulder build, skin tone, face/profile>"
+        )
+        schema["character_likeness_ok"] = True
+        schema["costume_match_note"] = (
+            "<compare CANDIDATE garment directly against LOCKED CAST REF: neckline, sleeve length/roll, fabric weave/drape, "
+            "back yoke/pleats, hem cut, and trousers>"
+        )
+        schema["costume_match_ok"] = True
+    schema.update({
+        "costume_props_note": "<describe props/set dressing and background architecture vs shot rules>",
+        "costume_props_ok": True,
+        "photoreal_note": "<does it read as a live-action 35mm film still vs CG/plastic render?>",
+        "photoreal_ok": True,
+        "anatomy_note": "<describe hands, fingers, limbs, legs, feet, posture, and figure count>",
+        "anatomy_ok": True,
+        "face_subject_note": "<describe faces (if visible), skin/hair/cloth realism, and any prop anomalies>",
+        "face_subject_ok": True,
+        "artifacts_note": "<describe props, perspective, frames, seams, or any defects/artefacts>",
+        "objects_artifacts_ok": True,
+        "defects": [],
+        "fit_to_show": True,
+    })
+    if has_preserve or bool(_preserve_blocks(unit)):
+        schema["preserve_seam_note"] = "<inspect framed wall print/crop for seams, double frame, or corruption>"
+        schema["preserve_seam_ok"] = True
+    if open_notes:
+        schema["director_notes_note"] = "<verify every open director flag is resolved>"
+        schema["director_notes_ok"] = True
+    if still_checks:
+        schema["checks"] = [
+            {"ask": c["ask"], "answer": bool(c.get("expect", True)), "note": "<literal observation>"}
+            for c in still_checks
+        ]
+
+    return {
+        "file": p.rel(candidate),
+        "abs_path": str(candidate.resolve()),
+        "sha256": _file_sha256(candidate),
+        "stage": "C5",
+        "unit": unit.id,
+        "state": state,
+        "face_visible": unit.data.get("face_visible", True) is not False,
+        "scene_context": _scene_context(unit, state),
+        "project_rubric_notes": metaprompts.vision_rubric_notes(p, unit),
+        "shot_rules": rules[:10],
+        "open_director_notes": open_notes[-5:],
+        "still_checks": still_checks,
+        "images": images,
+        "required_schema": schema,
+    }
+
+
+def _build_take_inspection_packet(p, unit, entry: dict, *, open_notes: list[dict]) -> dict:
+    cand = p.root / entry["file"]
+    t = unit.data.get("take") or {}
+    start_rel = t.get("start")
+    start_path = (p.root / start_rel) if start_rel else None
+    images = []
+    if start_path and start_path.is_file():
+        images.append({"role": "take_start", "path": p.rel(start_path), "abs_path": str(start_path.resolve())})
+    frame_paths = [Path(f) for f in (entry.get("_strip_frames") or []) if Path(f).is_file()]
+    if frame_paths:
+        strip_im = _make_take_strip_image(frame_paths)
+        strip_path = _inspect_dir(p, unit.shot) / f"{cand.stem}_strip.png"
+        strip_im.save(strip_path)
+        images.append({"role": "take_strip", "path": p.rel(strip_path), "abs_path": str(strip_path.resolve())})
+    return {
+        "file": entry["file"],
+        "abs_path": str(cand.resolve()),
+        "sha256": _file_sha256(cand),
+        "stage": "C7",
+        "unit": unit.id,
+        "face_visible": unit.data.get("face_visible", True) is not False,
+        "take_prompt": " ".join(str(t.get("prompt") or "").split())[:500],
+        "take_negative": " ".join(str(t.get("negative") or "").split())[:300],
+        "open_director_notes": open_notes[-5:],
+        "images": images,
+        "required_schema": {
+            "file": entry["file"],
+            "continuity_note": "<compare 0%..100% strip to start still for identity, wardrobe, props, lighting>",
+            "continuity_ok": True,
+            "motion_camera_note": "<describe motion, focus, and camera stability vs prompt and negative>",
+            "motion_camera_ok": True,
+            "anatomy_quality_note": "<describe hands, limbs, faces, and objects across all 5 frames>",
+            "anatomy_quality_ok": True,
+            "defects": [],
+            "fit_to_show": True,
+        },
+    }
+
+
+def _evaluate_agent_still_verdict(
+    verdict: dict,
+    unit,
+    *,
+    has_preserve: bool,
+    has_open_notes: bool,
+    has_cast_ref: bool = False,
+    themes: set[str],
+    by: str,
+    model: str,
+) -> tuple[bool, list[str], dict]:
+    """Apply the EXACT same fail-closed rubric to an agent-submitted still verdict."""
+    face_visible = unit.data.get("face_visible", True) is not False
+    check_orientation = (not face_visible) or ("back" in themes) or bool(unit.cast)
+    check_preserve = has_preserve or ("plate" in themes) or bool(_preserve_blocks(unit))
+    reasons: list[str] = []
+
+    if check_orientation and verdict.get("orientation_ok") is not True:
+        reasons.append(f"vision orientation: {verdict.get('orientation_note') or 'wrong or unverified orientation'}")
+    if has_cast_ref and verdict.get("character_likeness_ok") is not True:
+        reasons.append(
+            f"vision likeness: {verdict.get('character_likeness_note') or 'character silhouette/profile does not match locked cast ref'}"
+        )
+    if has_cast_ref and verdict.get("costume_match_ok") is not True:
+        reasons.append(
+            f"vision costume: {verdict.get('costume_match_note') or 'costume cut/sleeves/fabric do not match locked cast ref'}"
+        )
+    if verdict.get("costume_props_ok") is not True:
+        reasons.append(f"vision costume/props: {verdict.get('costume_props_note') or 'prop/costume defect'}")
+    if check_preserve and verdict.get("preserve_seam_ok") is not True:
+        reasons.append(f"vision preserve/seam: {verdict.get('preserve_seam_note') or 'floating/corrupted print'}")
+    if verdict.get("photoreal_ok") is not True:
+        reasons.append(f"vision photoreal: {verdict.get('photoreal_note') or 'still reads as 3D/plastic'}")
+    if has_open_notes and verdict.get("director_notes_ok") is not True:
+        reasons.append(f"vision director flag: {verdict.get('director_notes_note') or 'open director objection unresolved'}")
+    if verdict.get("anatomy_ok") is not True:
+        reasons.append(f"vision anatomy: {verdict.get('anatomy_note') or 'anatomy/limb/proportion defect'}")
+    if verdict.get("face_subject_ok") is not True:
+        reasons.append(f"vision face/subject: {verdict.get('face_subject_note') or 'face/skin/subject defect'}")
+    if verdict.get("objects_artifacts_ok") is not True:
+        reasons.append(f"vision artefacts: {verdict.get('artifacts_note') or verdict.get('objects_artifacts_note') or 'garbled object or visual artefact'}")
+    if verdict.get("fit_to_show") is not True:
+        reasons.append("vision general QC: marked not fit_to_show")
+
+    defects = _clean_defects(verdict.get("defects")) + _clean_defects(verdict.get("general_defects"))
+    seen_d = []
+    for d in defects:
+        if d not in seen_d:
+            seen_d.append(d)
+            reasons.append(f"vision defect: {d}")
+
+    still_checks = unit.data.get("still_checks") or []
+    submitted_checks = verdict.get("checks") or []
+    by_ask = {
+        str(c.get("ask") or "").strip(): c
+        for c in submitted_checks
+        if isinstance(c, dict) and c.get("ask")
+    }
+    answers = []
+    for idx, check in enumerate(still_checks):
+        ask = str(check["ask"]).strip()
+        sub = by_ask.get(ask)
+        if sub is None and idx < len(submitted_checks) and isinstance(submitted_checks[idx], dict):
+            sub = submitted_checks[idx]
+        ans = sub.get("answer") if isinstance(sub, dict) else None
+        note = str((sub or {}).get("note") or "")[:200]
+        answers.append({"ask": ask, "answer": ans if isinstance(ans, bool) else None, "note": note})
+        if not isinstance(ans, bool):
+            reasons.append(f"vision check unanswered (fail closed): {ask}")
+        elif ans != bool(check.get("expect", True)):
+            reasons.append(f"vision check: {ask} -> {ans} ({note})")
+
+    passed = len(reasons) == 0
+    details = {
+        "status": "pass" if passed else "fail",
+        "provider": "agent",
+        "model": model,
+        "by": by,
+        "orientation_ok": verdict.get("orientation_ok"),
+        "character_likeness_ok": verdict.get("character_likeness_ok") if has_cast_ref else None,
+        "costume_match_ok": verdict.get("costume_match_ok") if has_cast_ref else None,
+        "costume_props_ok": verdict.get("costume_props_ok"),
+        "preserve_seam_ok": verdict.get("preserve_seam_ok") if check_preserve else None,
+        "photoreal_ok": verdict.get("photoreal_ok"),
+        "director_notes_ok": verdict.get("director_notes_ok") if has_open_notes else None,
+        "anatomy_ok": verdict.get("anatomy_ok"),
+        "face_subject_ok": verdict.get("face_subject_ok"),
+        "objects_artifacts_ok": verdict.get("objects_artifacts_ok"),
+        "fit_to_show": verdict.get("fit_to_show"),
+        "checks": answers,
+        "defects": seen_d,
+        "notes": {
+            k: str(verdict.get(k) or "")[:300]
+            for k in ("orientation_note", "character_likeness_note", "costume_match_note", "costume_props_note",
+                      "preserve_seam_note", "photoreal_note", "director_notes_note", "anatomy_note",
+                      "face_subject_note", "artifacts_note")
+            if verdict.get(k)
+        },
+    }
+    return passed, reasons, details
+
+
+def _evaluate_agent_take_verdict(verdict: dict, *, by: str, model: str) -> tuple[bool, list[str], dict]:
+    reasons: list[str] = []
+    if verdict.get("continuity_ok") is not True:
+        reasons.append(f"take continuity: {verdict.get('continuity_note') or 'drift/morph from start frame'}")
+    if verdict.get("motion_camera_ok") is not True:
+        reasons.append(f"take motion/camera: {verdict.get('motion_camera_note') or 'unwanted motion or missed beat'}")
+    if verdict.get("anatomy_quality_ok") is not True:
+        reasons.append(f"take anatomy/quality: {verdict.get('anatomy_quality_note') or 'anatomy or artefact defect'}")
+    if verdict.get("fit_to_show") is not True:
+        reasons.append("take general QC: marked not fit_to_show")
+    defects = _clean_defects(verdict.get("defects"))
+    for d in defects:
+        reasons.append(f"take defect: {d}")
+    passed = len(reasons) == 0
+    details = {
+        "status": "pass" if passed else "fail",
+        "provider": "agent",
+        "model": model,
+        "by": by,
+        "continuity_ok": verdict.get("continuity_ok"),
+        "motion_camera_ok": verdict.get("motion_camera_ok"),
+        "anatomy_quality_ok": verdict.get("anatomy_quality_ok"),
+        "fit_to_show": verdict.get("fit_to_show"),
+        "defects": defects,
+        "notes": {
+            k: str(verdict.get(k) or "")[:300]
+            for k in ("continuity_note", "motion_camera_note", "anatomy_quality_note")
+            if verdict.get(k)
+        },
+    }
+    return passed, reasons, details
+
+
+def _validate_agent_verdict_payload(
+    verdict: dict, unit, stage: str, *, has_preserve: bool, has_open_notes: bool, has_cast_ref: bool = False
+) -> None:
+    """Reject incomplete or rubber-stamped agent verdicts before recording."""
+    if not isinstance(verdict, dict):
+        raise ValueError("each verdict must be a JSON object")
+    if stage == "C7":
+        req_bools = ("continuity_ok", "motion_camera_ok", "anatomy_quality_ok", "fit_to_show")
+        req_notes = ("continuity_note", "motion_camera_note", "anatomy_quality_note")
+    else:
+        req_bools = [
+            "orientation_ok", "costume_props_ok", "photoreal_ok",
+            "anatomy_ok", "face_subject_ok", "objects_artifacts_ok", "fit_to_show",
+        ]
+        req_notes = ["orientation_note", "costume_props_note", "anatomy_note", "artifacts_note"]
+        if has_cast_ref:
+            req_bools.extend(["character_likeness_ok", "costume_match_ok"])
+            req_notes.extend(["character_likeness_note", "costume_match_note"])
+        if has_preserve:
+            req_bools.append("preserve_seam_ok")
+        if has_open_notes:
+            req_bools.append("director_notes_ok")
+
+    for k in req_bools:
+        if not isinstance(verdict.get(k), bool):
+            raise ValueError(f"verdict for {verdict.get('file')} missing boolean field {k!r}")
+    for k in req_notes:
+        val = str(verdict.get(k) or (verdict.get("objects_artifacts_note") if k == "artifacts_note" else "") or "").strip()
+        if len(val) < 10:
+            raise ValueError(
+                f"verdict for {verdict.get('file')} requires a literal observation (>=10 chars) in {k!r}; "
+                "empty/rubber-stamp verdicts are rejected"
+            )
+    if "defects" in verdict and not isinstance(verdict["defects"], list):
+        raise ValueError(f"verdict for {verdict.get('file')}: 'defects' must be a list of strings")
+    if stage != "C7":
+        still_checks = unit.data.get("still_checks") or []
+        if still_checks:
+            subs = verdict.get("checks")
+            if not isinstance(subs, list) or len(subs) < len(still_checks):
+                raise ValueError(
+                    f"verdict for {verdict.get('file')} must answer all {len(still_checks)} still_checks items"
+                )
+            for idx, item in enumerate(subs[:len(still_checks)]):
+                if not isinstance(item, dict) or not isinstance(item.get("answer"), bool):
+                    raise ValueError(f"verdict checks[{idx}] must include boolean 'answer'")
+                if len(str(item.get("note") or "").strip()) < 5:
+                    raise ValueError(f"verdict checks[{idx}] must include a non-empty 'note' describing what you saw")
+
+
+def _present_findings(
+    p,
+    units,
+    memory: list[dict],
+    *,
+    stage: str,
+    require_vision: bool,
+    only_files: list | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+    caller: str | None = None,
+    agent_vision: bool | None = None,
+) -> tuple[list[dict], list[dict], str | None, list[dict]]:
     findings: list[dict] = []
     candidates: list[dict] = []
-    themes = _taste_themes(memory)
-    taste_hint = _fix_hint_from_taste(memory)
+    agent_requests: list[dict] = []
+    themes = _taste_themes(memory, project=p)
+    taste_hint = _fix_hint_from_taste(memory, project=p)
     hint = None
-    # Prioritize card still text + recent director notes/rejections for vision
     card_rules = [m["text"] for m in memory if m.get("source") == "card" and m.get("field", "").startswith(("still.", "face_visible"))]
     dir_rules = [m["text"] for m in memory if m.get("source") == "decisions" and m.get("verdict") in ("note", "rejected")][-6:]
     rules = (card_rules + dir_rules)[:10]
+
+    vcfg = None
+    vcfg_err = None
+    if require_vision:
+        try:
+            vcfg = _resolve_vision_cfg(p, provider=provider, model=model, caller=caller, agent_vision=agent_vision)
+        except Exception as e:
+            vcfg_err = str(e)
+
+    has_mp4 = bool(only_files and any(Path(f).suffix.lower() == ".mp4" for f in only_files))
+    is_takes = (stage == "C7") or has_mp4
+    stored_verdicts = _load_agent_verdicts(p, units[0].shot) if (vcfg and vcfg.get("provider") == "agent") else {}
+
     for u in units:
-        findings.extend(_check_locked_refs(p, u))
-        findings.extend(_check_taste_card(u, themes))
-        findings.extend(_check_preserve_source(p, u, themes))
+        if not is_takes:
+            findings.extend(_check_locked_refs(p, u))
+            findings.extend(_check_taste_card(u, themes, project=p))
+            findings.extend(_check_preserve_source(p, u, themes))
         mine = None
         if only_files is not None:
             mine = [f for f in only_files if u.owns(str(p.rel(Path(f))))]
-        f, per = _check_candidates_present(p, u, themes, only_files=mine)
+        if is_takes:
+            f, per = _check_takes_present(p, u, themes, only_files=mine, require_vision=require_vision)
+        else:
+            f, per = _check_candidates_present(p, u, themes, only_files=mine, require_vision=require_vision)
         findings.extend(f)
         for e in per:
             e["unit"] = u.id
-        # Run atomic cropped vision on EVERY candidate that cleared deterministic heuristics
-        survivors = [c for c in per if c.get("status") == "pass"]
-        if use_vision and survivors:
-            pres_blocks = _preserve_blocks(u)
-            v_passed, v_failed, v_errors = [], [], []
-            for idx, entry in enumerate(survivors):
-                st = entry.get("state") or "start"
-                board = u.folder / "blocking" / f"{u.id}_{st}_preview.png"
-                if not board.is_file():
-                    board = u.folder / "blocking" / f"{u.id}_start_preview.png"
-                path = p.root / entry["file"]
-                if not (board.is_file() and path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}):
-                    continue
-                pb = pres_blocks.get(st) or (next(iter(pres_blocks.values()), None) if len(pres_blocks) == 1 else None)
-                pres_id = (p.root / pb["id"]) if (pb and pb.get("id")) else None
-                ref_path = _first_ref_path(p, u, st)
-                # Release Ollama VRAM immediately after the final candidate
-                ka: str | int = 0 if idx == len(survivors) - 1 else "30s"
-                passed, reasons, details = _vision_check_candidate(
-                    p, u, board, path, entry, rules, themes, preserve_id=pres_id, ref_path=ref_path, keep_alive=ka
-                )
-                if passed is None:
-                    v_errors.append(details.get("error", "unavailable"))
-                    break
-                entry["vision"] = details
-                if passed:
-                    v_passed.append(entry["file"])
-                else:
+
+        survivors = [c for c in per if c.get("status") != "fail"]
+        if require_vision and survivors:
+            if vcfg is None:
+                err_msg = vcfg_err or "no reviewer/ollama vision model configured"
+                for entry in survivors:
                     entry["status"] = "fail"
-                    entry["issues"].extend(reasons)
-                    v_failed.append((entry["file"], "; ".join(reasons)))
-            if v_errors and not v_passed and not v_failed:
+                    entry["issues"].append(f"vision gate unavailable ({err_msg}); failing closed")
                 findings.append({
                     "id": "vision_unavailable",
-                    "status": "unsure",
-                    "objective": "vision present-gate vs board + taste rules",
-                    "evidence": [],
-                    "note": f"vision skipped ({v_errors[0]})",
-                    "blocks_present": False,
-                })
-            elif v_passed:
-                findings.append({
-                    "id": "vision_present",
-                    "status": "unsure",  # vision never hard-approves taste
-                    "objective": "atomic cropped vision checklist vs board + shot rules",
-                    "evidence": v_passed,
-                    "note": (
-                        f"{len(v_passed)} candidate(s) cleared vision checklist"
-                        + (f"; {len(v_failed)} failed vision" if v_failed else "")
-                    ),
-                    "blocks_present": False,
-                    "vision_raw": "pass",
-                })
-            elif v_failed:
-                summary = "; ".join(f"{Path(fn).name}: {why}" for fn, why in v_failed)[:500]
-                findings.append({
-                    "id": "vision_present",
                     "status": "fail",
-                    "objective": "atomic cropped vision checklist vs board + shot rules",
-                    "evidence": [fn for fn, _ in v_failed],
-                    "note": summary,
+                    "objective": "vision present-gate is required (fail closed)",
+                    "evidence": [e["file"] for e in survivors],
+                    "note": f"vision unavailable ({err_msg}); holding batch rather than passing unverified media",
                     "blocks_present": True,
-                    "vision_raw": "fail",
                     "fix_hint": _fix_hint_from_candidates(per, u, themes),
                 })
-                hint = summary or hint
+            elif vcfg.get("provider") == "agent":
+                pres_blocks = _preserve_blocks(u)
+                open_notes = preflight.open_director_notes(p, u, checkpoint="C7" if is_takes else "C5")
+                v_passed, v_failed, v_awaiting = [], [], []
+                for entry in survivors:
+                    rel = entry["file"]
+                    path = p.root / rel
+                    if not path.is_file():
+                        entry["status"] = "fail"
+                        entry["issues"].append("missing candidate file for vision QC")
+                        v_failed.append((rel, "missing candidate file"))
+                        continue
+                    sha = _file_sha256(path)
+                    rec = stored_verdicts.get(rel)
+                    st = entry.get("state") or "start"
+                    pb = pres_blocks.get(st) or (next(iter(pres_blocks.values()), None) if len(pres_blocks) == 1 else None)
+                    pres_id = (p.root / pb["id"]) if (pb and pb.get("id")) else None
+                    if isinstance(rec, dict) and rec.get("sha256") == sha and isinstance(rec.get("verdict"), dict):
+                        v_by = str(rec.get("by") or caller or "agent")
+                        v_model = str(rec.get("model") or vcfg.get("model") or "steering-agent")
+                        if is_takes:
+                            passed, reasons, details = _evaluate_agent_take_verdict(
+                                rec["verdict"], by=v_by, model=v_model
+                            )
+                        else:
+                            passed, reasons, details = _evaluate_agent_still_verdict(
+                                rec["verdict"], u,
+                                has_preserve=bool(pres_id and pres_id.is_file()),
+                                has_open_notes=bool(open_notes),
+                                has_cast_ref=_has_cast_ref_check(p, u),
+                                themes=themes,
+                                by=v_by,
+                                model=v_model,
+                            )
+                        entry["vision"] = details
+                        if passed:
+                            entry["status"] = "pass"
+                            v_passed.append(rel)
+                        else:
+                            entry["status"] = "fail"
+                            entry["issues"].extend(reasons)
+                            v_failed.append((rel, "; ".join(reasons)))
+                    else:
+                        entry["status"] = "awaiting_agent_review"
+                        v_awaiting.append(rel)
+                        if is_takes:
+                            pkt = _build_take_inspection_packet(p, u, entry, open_notes=open_notes)
+                        else:
+                            board = u.folder / "blocking" / f"{u.id}_{st}_preview.png"
+                            if not board.is_file():
+                                board = u.folder / "blocking" / f"{u.id}_start_preview.png"
+                            if not board.is_file():
+                                entry["status"] = "fail"
+                                entry["issues"].append("missing board preview for agent vision QC")
+                                v_awaiting.pop()
+                                v_failed.append((rel, "missing board preview"))
+                                continue
+                            ref_path = _first_ref_path(p, u, st)
+                            pkt = _build_still_inspection_packet(
+                                p, u, board, path,
+                                state=st,
+                                preserve_id=pres_id,
+                                ref_path=ref_path,
+                                rules=rules,
+                                open_notes=open_notes,
+                            )
+                        agent_requests.append(pkt)
+
+                if v_awaiting:
+                    findings.append({
+                        "id": "agent_review_required",
+                        "status": "unsure",
+                        "objective": "steering vision-capable agent must inspect candidates at full resolution and submit structured verdict",
+                        "evidence": v_awaiting,
+                        "note": (
+                            f"{len(v_awaiting)} candidate(s) awaiting steering-agent vision review "
+                            f"({vcfg['model']}); inspect images in agent_review_requests and run "
+                            f"`cooker review {u.shot} --verdict <json|file>` (or MCP `review_inspect` -> `review_verdict`)"
+                        ),
+                        "blocks_present": True,
+                        "vision_raw": "awaiting_agent_review",
+                    })
+                elif v_passed:
+                    findings.append({
+                        "id": "vision_present",
+                        "status": "unsure",
+                        "objective": "vision QC checklist + general defect audit",
+                        "evidence": v_passed,
+                        "note": (
+                            f"{len(v_passed)} candidate(s) cleared steering-agent vision ({vcfg['model']})"
+                            + (f"; {len(v_failed)} failed" if v_failed else "")
+                        ),
+                        "blocks_present": False,
+                        "vision_raw": "pass",
+                    })
+                elif v_failed:
+                    summary = "; ".join(f"{Path(fn).name}: {why}" for fn, why in v_failed)[:500]
+                    findings.append({
+                        "id": "vision_present",
+                        "status": "fail",
+                        "objective": "vision QC checklist + general defect audit",
+                        "evidence": [fn for fn, _ in v_failed],
+                        "note": summary,
+                        "blocks_present": True,
+                        "vision_raw": "fail",
+                        "fix_hint": _fix_hint_from_candidates(per, u, themes),
+                    })
+                    hint = _fix_hint_from_candidates(per, u, themes) or summary
+            else:
+                pres_blocks = _preserve_blocks(u)
+                open_notes = preflight.open_director_notes(p, u, checkpoint="C7" if is_takes else "C5")
+                v_passed, v_failed, v_errors = [], [], []
+                backend_down_err = None
+                for idx, entry in enumerate(survivors):
+                    if backend_down_err is not None:
+                        entry["status"] = "fail"
+                        entry["issues"].append(f"vision error ({backend_down_err}); failing closed")
+                        v_errors.append(backend_down_err)
+                        continue
+                    ka: str | int = 0 if idx == len(survivors) - 1 else "30s"
+                    if is_takes:
+                        passed, reasons, details = _vision_check_take(
+                            p, u, entry, keep_alive=ka, vcfg=vcfg, open_notes=open_notes
+                        )
+                    else:
+                        st = entry.get("state") or "start"
+                        board = u.folder / "blocking" / f"{u.id}_{st}_preview.png"
+                        if not board.is_file():
+                            board = u.folder / "blocking" / f"{u.id}_start_preview.png"
+                        path = p.root / entry["file"]
+                        if not (board.is_file() and path.is_file()):
+                            entry["status"] = "fail"
+                            entry["issues"].append("missing board or candidate file for vision QC")
+                            v_failed.append((entry["file"], "missing board or candidate file"))
+                            continue
+                        pb = pres_blocks.get(st) or (next(iter(pres_blocks.values()), None) if len(pres_blocks) == 1 else None)
+                        pres_id = (p.root / pb["id"]) if (pb and pb.get("id")) else None
+                        ref_path = _first_ref_path(p, u, st)
+                        passed, reasons, details = _vision_check_candidate(
+                            p, u, board, path, entry, rules, themes,
+                            preserve_id=pres_id, ref_path=ref_path, keep_alive=ka, vcfg=vcfg, open_notes=open_notes,
+                        )
+                    if passed is None:
+                        err = details.get("error", "unavailable")
+                        v_errors.append(err)
+                        entry["status"] = "fail"
+                        entry["issues"].append(f"vision error ({err}); failing closed")
+                        entry["vision"] = {"status": "error", "error": err,
+                                           "provider": vcfg["provider"], "model": vcfg["model"]}
+                        if any(tok in err.lower() for tok in ("missing api key", "connection refused", "nodename", "name or service")):
+                            backend_down_err = err
+                        continue
+                    entry["vision"] = details
+                    if passed:
+                        entry["status"] = "pass"
+                        v_passed.append(entry["file"])
+                    else:
+                        entry["status"] = "fail"
+                        entry["issues"].extend(reasons)
+                        v_failed.append((entry["file"], "; ".join(reasons)))
+
+                # Safety invariant: no candidate may ever remain "unverified"
+                for entry in per:
+                    if entry.get("status") == "unverified":
+                        entry["status"] = "fail"
+                        entry["issues"].append("unverified by vision gate; failing closed")
+
+                if v_errors and not v_passed and not v_failed:
+                    findings.append({
+                        "id": "vision_unavailable",
+                        "status": "fail",
+                        "objective": "vision present-gate is required (fail closed)",
+                        "evidence": [e["file"] for e in survivors],
+                        "note": f"vision failed ({v_errors[0]}); holding batch rather than passing unverified media",
+                        "blocks_present": True,
+                        "fix_hint": _fix_hint_from_candidates(per, u, themes),
+                    })
+                elif v_passed:
+                    findings.append({
+                        "id": "vision_present",
+                        "status": "unsure",  # vision never hard-approves taste
+                        "objective": "vision QC checklist + general defect audit",
+                        "evidence": v_passed,
+                        "note": (
+                            f"{len(v_passed)} candidate(s) cleared vision ({vcfg['provider']}/{vcfg['model']})"
+                            + (f"; {len(v_failed)} failed" if v_failed else "")
+                            + (f"; {len(v_errors)} errored" if v_errors else "")
+                        ),
+                        "blocks_present": False,
+                        "vision_raw": "pass",
+                    })
+                else:
+                    parts = [f"{Path(fn).name}: {why}" for fn, why in v_failed]
+                    if v_errors:
+                        parts.append(f"vision errors: {v_errors[0]}")
+                    summary = "; ".join(parts)[:500]
+                    findings.append({
+                        "id": "vision_present",
+                        "status": "fail",
+                        "objective": "vision QC checklist + general defect audit",
+                        "evidence": [fn for fn, _ in v_failed] or [e["file"] for e in survivors],
+                        "note": summary,
+                        "blocks_present": True,
+                        "vision_raw": "fail",
+                        "fix_hint": _fix_hint_from_candidates(per, u, themes),
+                    })
+                    hint = _fix_hint_from_candidates(per, u, themes) or summary
+
+        # Strip internal keys before returning report
+        for e in per:
+            e.pop("_strip_frames", None)
         candidates.extend(per)
         if not hint:
             for fnd in findings:
@@ -1163,21 +2421,60 @@ def _present_findings(p, units, memory: list[dict], use_vision: bool, only_files
                 if fnd.get("fix_hint"):
                     hint = fnd["fix_hint"]
                     break
-    return findings, candidates, hint or taste_hint
+    return findings, candidates, hint or taste_hint, agent_requests
 
 
-def run(p, shot: str, *, present: bool = False, vision: bool | None = None, only_files: list | None = None) -> dict:
+def quarantine_failed(project, report: dict) -> list[str]:
+    """Move failing candidates from stills/ or takes/ into _failed_gate/ beside them."""
+    moved = []
+    for cand in report.get("candidates") or []:
+        if cand.get("status") != "fail" or not cand.get("file"):
+            continue
+        src = project.root / cand["file"]
+        if src.is_file() and src.parent.name in ("stills", "takes"):
+            dst_dir = src.parent / "_failed_gate"
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            dst = dst_dir / src.name
+            src.replace(dst)
+            moved.append(project.rel(dst))
+    return moved
+
+
+def run(
+    p,
+    shot: str,
+    *,
+    present: bool = False,
+    vision: bool | None = None,
+    only_files: list | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+    quarantine: bool = False,
+    caller: str | None = None,
+    agent_vision: bool | None = None,
+) -> dict:
     """Check one shot. status is pass | fail | unsure. Never writes decisions.log approvals.
 
-    present=True runs the pre-present gate (heuristics + optional vision) and sets may_present.
-    vision=None means auto when present and Ollama is configured; False skips; True attempts.
+    present=True runs the fail-closed pre-present gate (provenance + heuristics + vision) and sets may_present.
+    vision=None (default) or True REQUIRES vision and fails closed if unavailable/errored.
+    vision=False is an explicit heuristics-only override (stamped vision_bypassed=True).
     """
     units = [u for u in shots.load(p) if shot in (u.id, u.shot)]
     if not units:
         raise LookupError(f"no shot or unit {shot}")
     records = decisions.read(p)
+    stage = (
+        "C5"
+        if any(_unit_state_map(p, u, records).get("C5", gates.state(p, "C5", u, records=records)).status != "approved"
+               for u in units)
+        else "C7"
+    )
+    if only_files and any(Path(f).suffix.lower() == ".mp4" for f in only_files):
+        stage = "C7"
+    elif only_files and any(Path(f).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"} for f in only_files):
+        stage = "C5"
     memory = taste_memory(p, units[0].shot)
-    themes = _taste_themes(memory)
+    themes = _taste_themes(memory, project=p)
     findings: list[dict] = []
     objectives = []
     for u in units:
@@ -1186,15 +2483,25 @@ def run(p, shot: str, *, present: bool = False, vision: bool | None = None, only
             if m.get("source") == "decisions" and m.get("verdict") in ("note", "rejected"):
                 objs.append(f"[taste] {m['text'][:200]}")
         objectives.append({"unit": u.id, "objectives": objs})
-        findings.extend(_check_void(p, u, only_files=only_files))
+        findings.extend(_check_void(p, u, only_files=only_files, stage=stage))
         findings.extend(_check_files(p, u, records))
         findings.extend(_check_stated(p, u, objs))
 
     candidates: list[dict] = []
-    fix_hint = _fix_hint_from_taste(memory)
+    agent_requests: list[dict] = []
+    fix_hint = _fix_hint_from_taste(memory, project=p)
+    require_vision = (vision is not False)
     if present:
-        use_vision = (_vision_available(p) is not None) if vision is None else bool(vision)
-        pf, candidates, hint = _present_findings(p, units, memory, use_vision, only_files=only_files)
+        pf, candidates, hint, agent_requests = _present_findings(
+            p, units, memory,
+            stage=stage,
+            require_vision=require_vision,
+            only_files=only_files,
+            provider=provider,
+            model=model,
+            caller=caller,
+            agent_vision=agent_vision,
+        )
         findings.extend(pf)
         fix_hint = hint or fix_hint
 
@@ -1206,42 +2513,41 @@ def run(p, shot: str, *, present: bool = False, vision: bool | None = None, only
     else:
         overall = "pass"
 
-    blocks = any(f.get("blocks_present") for f in findings if f.get("status") == "fail")
+    awaiting_agent = any(c.get("status") == "awaiting_agent_review" for c in candidates)
+    blocks = any(f.get("blocks_present") for f in findings if f.get("status") == "fail") or awaiting_agent
     may_present = not blocks
-    if present and candidates and all(c.get("status") == "fail" for c in candidates):
+    if present and candidates and not any(c.get("status") == "pass" for c in candidates):
         may_present = False
-    # Pass candidates that still fail open taste (Outfitter) without vision: hold for director/vision
-    if present and may_present and "outfitter" in themes and not any(
-        f.get("id") == "vision_present" and f.get("vision_raw") == "pass" for f in findings
-    ):
-        # Only hold when Ollama is configured (vision was attempted or available); else allow present
-        # but annotate — agents must not treat pass as Arch-approved.
-        if _vision_available(p) is not None and (vision is None or vision is True):
-            may_present = False
-            findings.append({
-                "id": "taste_outfitter_needs_vision_pass",
-                "status": "fail",
-                "objective": "Outfitter/Arch taste: vision must pass before present",
-                "evidence": [c["file"] for c in candidates if c.get("status") == "pass"],
-                "note": "heuristics cannot verify twin-rail Arch; vision fail/skip holds the sheet",
-                "blocks_present": True,
-                "fix_hint": fix_hint or (
-                    "lock Outfitter via still_refs; re-run ≤4 seeds or ask director"
-                ),
-            })
-            overall = "fail"
-            fix_hint = findings[-1].get("fix_hint") or fix_hint
 
-    action = "present" if (present and may_present) else ("hold" if present else "review")
+    if present and awaiting_agent:
+        action = "inspect_required"
+        fix_hint = None
+    elif present and may_present:
+        action = "present"
+        fix_hint = None
+    elif present:
+        action = "hold"
+    else:
+        action = "review"
+
     note = (
         "Reviewer never records approved/rejected. "
-        + ("Present gate: do not show the sheet when may_present is false; apply fix_hint (≤4 seeds) via "
-           "cooker stills/takes — never paste-patch candidates. " if present else "")
-        + "On hold, stop show-and-tell. On may_present true, show only candidate status=pass and wait for "
-          "the director's pick — pass means fit to show, not approved."
+        + ("Steering-agent vision review required: inspect every image in agent_review_requests at full resolution "
+           "and submit a structured verdict via `cooker review <shot> --verdict <json|file>` (or MCP `review_verdict`). "
+           if awaiting_agent else "")
+        + ("Present gate fails closed: do not show the sheet when may_present is false; diagnose root cause, "
+           "apply fix_hint, and verify on 1 seed via cooker stills/takes — never paste-patch candidates. "
+           if (present and not awaiting_agent) else "")
+        + "On may_present true, still inspect every passing candidate at full resolution yourself before showing "
+          "the director — pass is a floor, not approval."
     )
 
-    stage = "C5" if any(gates.state(p, "C5", u, records=records).status != "approved" for u in units) else "C7"
+    vcfg_active = None
+    try:
+        vcfg_active = _resolve_vision_cfg(p, provider=provider, model=model, caller=caller, agent_vision=agent_vision)
+    except Exception:
+        vcfg_active = None
+
     out = {
         "shot": units[0].shot,
         "units": [u.id for u in units],
@@ -1256,12 +2562,181 @@ def run(p, shot: str, *, present: bool = False, vision: bool | None = None, only
         "fix_hint": fix_hint,
         "action": action,
         "note": note,
+        "vision_config": ({"provider": vcfg_active["provider"], "model": vcfg_active["model"]} if vcfg_active else None),
     }
     if present:
         out["candidates"] = candidates
         out["present"] = True
+        out["vision_bypassed"] = not require_vision
         out["show"] = [c["file"] for c in candidates if c.get("status") == "pass"] if may_present else []
+        if agent_requests:
+            out["agent_review_requests"] = agent_requests
+        if quarantine:
+            moved = quarantine_failed(p, out)
+            if moved:
+                out["quarantined"] = moved
     return out
+
+
+def submit_verdict(
+    p,
+    shot: str,
+    payload,
+    *,
+    by: str = "agent",
+    model: str | None = None,
+    finalize: bool = True,
+) -> dict:
+    """Record a steering vision-capable agent's structured verdict(s) and re-run the present gate.
+
+    Rejects missing booleans or rubber-stamped empty observation notes. Binds each verdict to the
+    candidate's SHA-256 hash so any later modification invalidates it.
+    """
+    units = [u for u in shots.load(p) if shot in (u.id, u.shot)]
+    if not units:
+        raise LookupError(f"no shot or unit {shot}")
+    shot_id = units[0].shot
+    if isinstance(payload, dict) and "candidates" in payload and isinstance(payload["candidates"], list):
+        items = payload["candidates"]
+    elif isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        items = [payload]
+    else:
+        raise ValueError("verdict payload must be a JSON object or list of objects")
+    if not items:
+        raise ValueError("verdict payload contains no candidates")
+
+    store = _load_agent_verdicts(p, shot_id)
+    vcfg = _resolve_vision_cfg(p, provider="agent", model=model, caller=by, agent_vision=True)
+    eff_model = model or (vcfg.get("model") if vcfg else None) or "steering-agent"
+    submitted_files: list[Path] = []
+    stage_seen: str | None = None
+
+    for item in items:
+        if not isinstance(item, dict) or not item.get("file"):
+            raise ValueError("each verdict must specify 'file' (relative or absolute candidate path)")
+        raw_path = Path(item["file"])
+        cand = raw_path if raw_path.is_absolute() else (p.root / raw_path)
+        if not cand.is_file():
+            raise FileNotFoundError(f"verdict candidate not found on disk: {item['file']}")
+        rel = p.rel(cand)
+        owner = next((u for u in units if u.owns(rel)), None)
+        if owner is None:
+            raise ValueError(f"candidate {rel} does not belong to shot {shot_id}")
+        item_stage = "C7" if cand.suffix.lower() == ".mp4" else "C5"
+        stage_seen = stage_seen or item_stage
+        open_notes = preflight.open_director_notes(p, owner, checkpoint=item_stage)
+        has_preserve = bool(_preserve_blocks(owner)) if item_stage == "C5" else False
+        has_cast_ref = _has_cast_ref_check(p, owner) if item_stage == "C5" else False
+        _validate_agent_verdict_payload(
+            item, owner, item_stage,
+            has_preserve=has_preserve, has_open_notes=bool(open_notes), has_cast_ref=has_cast_ref,
+        )
+        store[rel] = {
+            "file": rel,
+            "sha256": _file_sha256(cand),
+            "stage": item_stage,
+            "by": by,
+            "model": eff_model,
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "verdict": item,
+        }
+        submitted_files.append(cand)
+
+    _save_agent_verdicts(p, shot_id, store)
+
+    # Preserve full batch if a prior inspect_required report exists
+    batch_files = list(submitted_files)
+    prev_path = p.root / ".media-cooker" / "reviews" / f"{shot_id}.json"
+    if prev_path.is_file():
+        try:
+            prev = json.loads(prev_path.read_text())
+            if prev.get("action") == "inspect_required":
+                for c in prev.get("candidates") or []:
+                    fp = p.root / c["file"]
+                    if fp.is_file() and fp not in batch_files:
+                        batch_files.append(fp)
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    report = run(
+        p, shot_id,
+        present=True,
+        only_files=batch_files,
+        provider="agent",
+        model=eff_model,
+        caller=by,
+        agent_vision=True,
+        quarantine=False,
+    )
+
+    if finalize:
+        quarantined = quarantine_failed(p, report)
+        if quarantined:
+            report["quarantined"] = quarantined
+        if report.get("action") != "inspect_required":
+            kind = "takes" if (stage_seen == "C7" or report.get("stage") == "C7") else "stills"
+            held = not bool(report.get("may_present"))
+            guards.record_run(p, units, kind, held=held)
+            if kind == "stills":
+                from . import stills as stills_mod
+                out_dir = units[0].folder / "stills"
+                sheet = out_dir / f"{shot_id}_stills.png"
+                if held:
+                    hold_dir = out_dir / "_hold"
+                    held_moved = []
+                    for cand_p in batch_files:
+                        if cand_p.is_file() and cand_p.parent.resolve() == out_dir.resolve():
+                            hold_dir.mkdir(parents=True, exist_ok=True)
+                            dst = hold_dir / cand_p.name
+                            cand_p.replace(dst)
+                            held_moved.append(p.rel(dst))
+                    if held_moved:
+                        report["held_files"] = held_moved
+                    if sheet.is_file():
+                        hold_dir.mkdir(parents=True, exist_ok=True)
+                        sheet.replace(hold_dir / f"held_{sheet.name}")
+                    (out_dir / f"{shot_id}_stills.json").write_text("{}\n")
+                    report["sheet"] = None
+                else:
+                    show_set = set(report.get("show") or [])
+                    sheet_out, index = stills_mod._build_sheet(
+                        p, units, out_dir, show_only=show_set or None, cell_w=640, max_cols=2
+                    )
+                    report["sheet"] = p.rel(sheet_out) if sheet_out and sheet_out.is_file() else None
+                    report["sheet_index"] = {str(k): v for k, v in index.items()}
+            else:
+                from . import takes as takes_mod
+                out_dir = units[0].folder / "takes"
+                label = shot_id if len(units) > 1 else f"{units[0].id}_{units[0].data['take'].get('name', 's')}"
+                sheet = out_dir / f"{label}_takes.png"
+                if held:
+                    hold_dir = out_dir / "_hold"
+                    held_moved = []
+                    for cand_p in batch_files:
+                        if cand_p.is_file() and cand_p.parent.resolve() == out_dir.resolve():
+                            hold_dir.mkdir(parents=True, exist_ok=True)
+                            dst = hold_dir / cand_p.name
+                            cand_p.replace(dst)
+                            held_moved.append(p.rel(dst))
+                    if held_moved:
+                        report["held_files"] = held_moved
+                    if sheet.is_file():
+                        hold_dir.mkdir(parents=True, exist_ok=True)
+                        sheet.replace(hold_dir / f"held_{sheet.name}")
+                    report["sheet"] = None
+                else:
+                    sheet_out = takes_mod.rebuild_sheet(p, units, show_only=set(report.get("show") or []))
+                    report["sheet"] = p.rel(sheet_out) if sheet_out and sheet_out.is_file() else None
+
+    write_report(p, report)
+    Runtime(p).emit(
+        "agent_verdict", by, shot=shot_id, model=eff_model,
+        may_present=report.get("may_present"), action=report.get("action"),
+        files=[p.rel(f) for f in submitted_files],
+    )
+    return report
 
 
 def write_report(project, report: dict) -> Path:
@@ -1273,14 +2748,25 @@ def write_report(project, report: dict) -> Path:
     return dest
 
 
-def after_generation(project, shot: str, candidates: list | None = None) -> dict | None:
-    """If reviewer is on, run present-gate review and print COOKER REVIEW / COOKER HOLD.
-
-    candidates is the stills this run just wrote. Older files on disk are not part of the batch.
-    """
+def after_generation(
+    project,
+    shot: str,
+    candidates: list | None = None,
+    *,
+    caller: str | None = None,
+    agent_vision: bool | None = None,
+) -> dict | None:
+    """If reviewer is on (default), run fail-closed present-gate review and print COOKER REVIEW / HOLD / SHOW."""
     if not Runtime(project).reviewer():
         return None
-    report = run(project, shot, present=True, only_files=candidates)
+    eff_caller = caller if caller is not None else os.environ.get("COOKER_ACTOR")
+    report = run(
+        project, shot,
+        present=True,
+        only_files=candidates,
+        caller=eff_caller,
+        agent_vision=agent_vision,
+    )
     path = write_report(project, report)
     print(
         f"COOKER REVIEW {report['shot']} {report['status']} may_present={report['may_present']} "
@@ -1288,16 +2774,27 @@ def after_generation(project, shot: str, candidates: list | None = None) -> dict
         + (f" fix_hint={report['fix_hint']!r}" if report.get("fix_hint") else ""),
         flush=True,
     )
-    if not report.get("may_present"):
+    if report.get("action") == "inspect_required":
+        reqs = report.get("agent_review_requests") or []
+        print(
+            f"COOKER AGENT REVIEW REQUIRED {report['shot']}: inspect {len(reqs)} candidate(s) at full resolution "
+            f"and submit structured verdict via `cooker review {report['shot']} --verdict <json|file>` "
+            f"(or MCP `review_inspect` -> `review_verdict`).",
+            flush=True,
+        )
+        for req in reqs:
+            imgs = ", ".join(f"{im['role']}={im['abs_path']}" for im in req.get("images") or [])
+            print(f"  INSPECT {req['file']}: {imgs}", flush=True)
+    elif not report.get("may_present"):
         print(
             f"COOKER HOLD {report['shot']}: do not present the sheet; "
-            f"apply fix_hint then re-queue through Cooker (≤4 seeds). "
+            f"diagnose root cause, apply fix_hint, and verify on 1 seed through Cooker. "
             f"Do not paste-patch candidates.",
             flush=True,
         )
     elif report.get("show"):
         print(
-            f"COOKER SHOW {report['shot']}: may_present; show only {', '.join(report['show'])}",
+            f"COOKER SHOW {report['shot']}: may_present; inspect full-res then show only {', '.join(report['show'])}",
             flush=True,
         )
     return report

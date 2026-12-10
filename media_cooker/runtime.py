@@ -101,10 +101,10 @@ class Runtime:
         self.emit("autopilot", by, on=bool(on))
         return bool(on)
 
-    # reviewer (independent objective checks; default off — no behaviour change until turned on)
+    # reviewer (independent objective checks; default on — director may toggle off)
 
     def reviewer(self):
-        return bool(self.read("state.json", {}).get("reviewer", False))
+        return bool(self.read("state.json", {}).get("reviewer", True))
 
     def set_reviewer(self, on, by):
         if not is_director(by):
@@ -115,6 +115,44 @@ class Runtime:
             self.write("state.json", state)
         self.emit("reviewer", by, on=bool(on))
         return bool(on)
+
+    def reviewer_config(self):
+        cfg = self.read("state.json", {}).get("reviewer_config")
+        return dict(cfg) if isinstance(cfg, dict) else {}
+
+    def set_reviewer_config(self, updates, by, *, reset=False):
+        """Both the director and agents (while autopilot is on) may select the vision provider/model."""
+        self.check(by, "configure reviewer")
+        allowed = {"provider", "model", "url", "api_key_env", "think", "timeout",
+                   "agent_vision", "agent_model", "api", "local"}
+        with self.lock():
+            state = self.read("state.json", {})
+            cur = {} if reset else dict(state.get("reviewer_config") or {})
+            for k, v in (updates or {}).items():
+                if k not in allowed:
+                    raise ValueError(f"unknown reviewer config key {k!r}")
+                if k in ("api", "local") and isinstance(v, dict):
+                    merged = dict(cur.get(k) or {})
+                    for sk, sv in v.items():
+                        if sv is None or sv == "":
+                            merged.pop(sk, None)
+                        else:
+                            merged[sk] = sv
+                    if merged:
+                        cur[k] = merged
+                    else:
+                        cur.pop(k, None)
+                elif v is None or v == "":
+                    cur.pop(k, None)
+                else:
+                    cur[k] = v
+            if cur:
+                state["reviewer_config"] = cur
+            else:
+                state.pop("reviewer_config", None)
+            self.write("state.json", state)
+        self.emit("reviewer_config", by, reset=bool(reset), config=cur)
+        return cur
 
     def edit_sessions(self):
         """Studio heartbeats under .media-cooker/sessions/ (if any). Non-empty means the director may have edit.blend open."""

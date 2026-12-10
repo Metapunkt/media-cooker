@@ -42,7 +42,7 @@ After a scene change, say which object or material you changed.
 status.next is information. Queue a job only when the user's message asks for that work.
 shot_set expect is the hash from shot_get, the short hex string, not the card.
 Saying you will update the shot card or queue a job does nothing. Call shot_set or submit.
-A faceless mannequin still is already set up. Cooker sends the blocking frame as Picture 1 and the locked outfit as Picture 2, and does not start from the stand-in costume. Do not set still_denoise, still_refs, or still.start on that shot. Edit framing or picture if the shot description is wrong, then submit stills. Before a stills submit on any other shot, view the still you are judging."""
+Project-specific still recipes (if declared in `<project>/metaprompts/stills.yaml`) run automatically when opted in; do not override recipe-locked fields unless asked. Before presenting or re-running any shot, ALWAYS open every candidate at full resolution with view and inspect the whole frame (board match, open director notes, anatomy, hands, wrists, limbs, hips, faces, props, lighting/seams, artefacts) — never wave a still through just because the automated gate passed. After a held run, classify the root cause (visual input/board vs route/params vs wording) and test 1 seed before running a 4-seed sheet."""
 
 
 def _latest_user(rows):
@@ -76,7 +76,7 @@ def _record_go(p, rows, kind, shot, by):
     units = api.units_for(p, shot)
     if kind == "stills":
         from . import gates
-        if all(gates.state(p, "C4", u).status == "approved" for u in units):
+        if all(gates.unit_states(p, u)[0].status == "approved" for u in units):
             return False
         files = [str(units[0].rel_folder / "shot.yaml")]
         for u in units:
@@ -154,7 +154,7 @@ def _record_director_approval(p, text, rows, shot, by):
             api.conform(p, u.shot, by)
             return f"[cooker] Approved C7 for {u.shot} ({cand}) and conformed shots/{u.shot}/edit/{u.id}.mp4."
     if not wants_take and seed_n is not None:
-        if gates.state(p, "C4", u).status != "approved":
+        if gates.unit_states(p, u)[0].status != "approved":
             prev = u.folder / "blocking" / f"{u.id}_start_preview.png"
             c4_files = [str(u.rel_folder / "shot.yaml")] + ([p.rel(prev)] if prev.is_file() else [])
             api.approve(p, "C4", f"shot:{u.shot}", t, c4_files, "approved", by)

@@ -103,16 +103,100 @@ def _run_state_path(project):
     return p
 
 
+def _provenance_path(project):
+    p = project.root / ".media-cooker" / "provenance.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _read_provenance(project) -> dict:
+    path = _provenance_path(project)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def record_provenance(project, files, *, source="cooker", kind="stills", unit_id=None, by=None):
+    """Record SHA-256 hashes of Cooker-generated (or director-resumed) candidates for tamper detection."""
+    data = _read_provenance(project)
+    now = time.time()
+    for f in files:
+        p = Path(f)
+        if not p.is_file():
+            continue
+        try:
+            rel = project.rel(p)
+        except ValueError:
+            continue
+        data[rel] = {
+            "sha256": decisions.sha256(p),
+            "source": source,
+            "kind": kind,
+            "unit": unit_id,
+            "by": by,
+            "time": now,
+        }
+    _provenance_path(project).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    return data
+
+
+def check_provenance(project, unit, path, *, kind="stills") -> tuple[bool, str | None]:
+    """Verify candidate came from Cooker (or director manual handoff via cooker resume) and was not tampered with."""
+    data = _read_provenance(project)
+    if not data:
+        return True, None
+    p = Path(path)
+    if not p.is_file():
+        return False, "candidate file missing on disk"
+    try:
+        rel = project.rel(p)
+    except ValueError:
+        return True, None
+    rec = data.get(rel)
+    if rec is not None:
+        actual = decisions.sha256(p)
+        if actual != rec.get("sha256"):
+            return False, (
+                f"candidate modified outside Cooker (sha256 mismatch vs {rec.get('source', 'cooker')} provenance); "
+                "re-run through Cooker or record a director manual handoff via `cooker resume`"
+            )
+        return True, None
+    # If provenance is already active for this unit+kind, flag newer untracked files dropped in outside Cooker.
+    unit_times = [
+        float(v.get("time") or 0)
+        for v in data.values()
+        if isinstance(v, dict) and v.get("unit") == unit.id and v.get("kind") == kind
+    ]
+    if unit_times and p.stat().st_mtime > min(unit_times) + 1.0:
+        return False, (
+            "untracked candidate not written by Cooker or `cooker resume`; "
+            "do not place out-of-pipeline edits into stills/takes"
+        )
+    return True, None
+
+
 def record_run(project, units, kind, held=False):
     path = _run_state_path(project)
     try:
         data = json.loads(path.read_text()) if path.is_file() else {}
     except Exception:
         data = {}
+    checkpoint = {"stills": "C5", "takes": "C7"}.get(kind)
+    records = decisions.read(project) if checkpoint else []
     for u in units:
-        data[f"{kind}:{u.id}"] = {
+        key = f"{kind}:{u.id}"
+        prev = data.get(key) or {}
+        t0 = _since(project, u, checkpoint, records) if checkpoint else 0.0
+        prev_streak = int(prev.get("hold_streak") or 0) if float(prev.get("time") or 0.0) >= t0 else 0
+        streak = (prev_streak + 1) if held else 0
+        data[key] = {
             "fingerprint": _input_fingerprint(project, u, kind),
             "held": bool(held),
+            "hold_streak": streak,
             "time": time.time(),
         }
     path.write_text(json.dumps(data, indent=2) + "\n")
@@ -134,13 +218,27 @@ def rounds(project, units, kind, seeds=None):
         if n > MAX_PER_RUN:
             raise gates.GateError(f"{u.id}: {n} seeds in one run; a round is at most {MAX_PER_RUN}. Show those to the "
                                   "director first")
-        prev = run_state.get(f"{kind}:{u.id}") or {}
-        if prev.get("held") and prev.get("fingerprint") == _input_fingerprint(project, u, kind):
-            raise gates.GateError(
-                f"{u.id}: previous {kind} run was HELD and inputs have not changed; apply fix_hint "
-                "(edit shot.yaml or re-render blocking) before retrying"
-            )
         t0 = _since(project, u, checkpoint, records)
+        prev = run_state.get(f"{kind}:{u.id}") or {}
+        held_active = bool(prev.get("held")) and float(prev.get("time") or 0.0) >= t0
+        if held_active:
+            if prev.get("fingerprint") == _input_fingerprint(project, u, kind):
+                raise gates.GateError(
+                    f"{u.id}: previous {kind} run was HELD and inputs have not changed; apply fix_hint "
+                    "(edit shot.yaml or re-render blocking) before retrying"
+                )
+            streak = int(prev.get("hold_streak") or 1)
+            if streak >= 2:
+                raise gates.GateError(
+                    f"{u.id}: {streak} consecutive HELD {kind} runs with no director word since — stop tweaking prompts; "
+                    f"diagnose visual inputs (board, references, route) and ask the director or record a director note "
+                    f"on {checkpoint}"
+                )
+            if n > 1:
+                raise gates.GateError(
+                    f"{u.id}: previous {kind} run was HELD — verify your fix on 1 seed first (--seeds <N>) before "
+                    f"spending a {n}-seed batch (or record a director note on {checkpoint})"
+                )
         since = [f for f in made(u, checkpoint) if f.stat().st_mtime > t0]
         if len(since) >= PICK_AFTER and gates.state(project, checkpoint, u, records=records).status != "approved":
             raise gates.GateError(

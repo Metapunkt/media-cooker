@@ -245,7 +245,7 @@ share the work without conflicts, and section 16 the API any agent hooks into.
 | `cooker shot get <shot>` / `shot set <unit> <key> <value> [--expect hash]` | reads a card; sets one value, comments and layout kept, compare-and-swap (built) |
 | `cooker claim / release <shot>`, `cooker autopilot [on\|off]` | who drives a shot; whether agents may act (built) |
 | `cooker where <shot\|file>` | absolute paths to open for manual work; lineage takes→polish→edit (built) |
-| `cooker reviewer [on\|off]`, `cooker review <shot>` | togglable Checker; never approves (built; default off) |
+| `cooker reviewer [on\|off] [--provider ...] [--model ...]`, `cooker review <shot>`, `cooker check <shot>` | fail-closed Checker (default on; configurable local/API vision); pre-flight audit; never approves (built) |
 | `cooker voice pack <cast>` | reusable voice reference kit from casting/<cast>/voice (built) |
 | `cooker jobs [--all]`, `job <id> [--wait]`, `cancel <id>`, `worker` | the shared queue (built); `block`, `stills`, `takes` queue a job and follow it, `--detach` returns at once |
 | `cooker events [--since n]` | everything that happened, numbered (built) |
@@ -538,7 +538,7 @@ Tests: `pipeline/tests/test_lessons.py`, `pipeline/tests/test_datasets_fx.py`.
 ## 19. Agency after Big Man's Trouble (built 2026-11-23)
 
 - **`where` / `media.lineage`:** humans and agents share one map of files; polish under `polish/`; cut reads `edit/`.
-- **`reviewer` (default off) + `review`:** Checker agent may block autopilot; never writes director approvals. Skill `film-review`.
+- **`reviewer` (default on) + `review` + `check`:** fail-closed Checker gate (local Ollama or OpenAI/Anthropic/Gemini vision, configurable by director or agent) + general defect audit + C7 take review + provenance hashing + pre-flight check; never writes director approvals. Skill `film-review`.
 - **`review --present` (ADR-025):** taste memory from the card + `decisions.log`; hard present-gate heuristics (board-like
   stills, face on `face_visible: false`, missing `still_refs` / preserve paths); optional Ollama vision. `may_present`
   gates showing the sheet; `may_approve` stays false. Jobs emit `COOKER REVIEW` when reviewer is on.
@@ -546,3 +546,17 @@ Tests: `pipeline/tests/test_lessons.py`, `pipeline/tests/test_datasets_fx.py`.
 - **`voice pack`:** export cast voice refs for the next project.
 - **Deferred (needs director OK or more design):** queued upscale job into `polish/`; automatic VSE fps retime; Studio UI buttons for where/reviewer (CLI/MCP/API are enough for agents today).
 Tests for this section: `pipeline/tests/test_agency.py`.
+
+## 20. Architecture Governance, Project Metaprompts & Versioned Recipes (ADR 0001–0005)
+
+Media Cooker is governed by an append-only ADR + PRD + System Map chain inside `docs/`:
+- **`docs/SYSTEM_MAP.md`** — Layer boundaries, non-negotiable invariants, and the 5-step governance update protocol.
+- **`docs/architectural-decisions/`** (`0001`–`0005`) — Authoritative engine architecture decisions.
+- **`docs/product-requirements/`** — Requirement contracts (`REQ-PIPE-*`, `REQ-REV-*`, `REQ-GOV-*`) linked to automated tests.
+
+Key structural contracts enforced by `tests/test_architecture_invariants.py`:
+- **Zero project hardcoding (`ADR 0002`):** `media_cooker/` and `skills/` contain no film-specific paths, cast prose, prop keywords, or chroma assumptions. Specialized still routes and post-stages are explicit opt-in only.
+- **Project metaprompts & versioned recipes (`ADR 0003`):** Projects declare custom prompt templates and still recipes in `<project>/metaprompts/stills.yaml` and custom/override ComfyUI graphs in `<project>/recipes/*.json`; Cooker ships frozen v1 recipes in `media_cooker/recipes/`.
+- **Declarative review rubrics (`ADR 0004`):** Projects declare review thresholds, preserve matte colors, domain taste themes, and `vision_rubric_notes` in `<project>/metaprompts/review.yaml`; Cooker executes them inside the fail-closed present gate.
+- **Modular composable skills (`ADR 0005`):** `skills/film-pipeline/`, `film-review/`, `record-decision/`, `cooker-visual-qc/`, `cooker-diagnose/`, and `cooker-project-authoring/`.
+

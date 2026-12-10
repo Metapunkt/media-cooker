@@ -1,84 +1,43 @@
-"""still: a photographic start frame from a Blender preview render, with Qwen-Image-Edit-2511 + Lightning (4 steps)
-and the character's LoRA. Picture 1 is the render (camera, layout, light); Picture 2 onward are cast references.
-Proven on Seam Allowance 2.05, 3.05, 3.06 and the pre-pipeline 3.07 stills.
+"""still: a photographic start frame from a 3D blocking render, built via versioned recipes
+(`media_cooker/recipes/qwen_edit_v1.json`, `qwen_masked_inpaint_v1.json`, or `<project>/recipes/*.json`).
 
-A faceless mannequin shot has no one in cast. The stand-in cap and dress in Picture 1 are not the costume.
-Those stills use the locked outfit plate as Picture 2 and start from noise (denoise 1), which is how 3.06
-and the approved mannequin frames were made. The chat does not choose that stack.
+Picture 1 is the blocking render (camera, layout, light); Picture 2 onward are cast or look references.
+Project-specific recipes (e.g., locked costume/prop workflows) live declaratively in
+`<project>/metaprompts/stills.yaml` and run only when explicitly matched or opted in — never hardcoded here.
 """
 from pathlib import Path
 import re
 
-from .. import gates, guards, identity
+from .. import gates, guards, identity, metaprompts, recipes
 
-# The cloth plate used by the 3.06 still: pleated indigo gèlè, àdìrẹ bodice and wrapper, face greyed out.
-LOCKED_OUTFIT = "lookdev/outfit_hero_faceless.png"
 MAX_IMAGES = 3
 _BAD_PRESERVE_DIRS = {"_hold", "_failed_gate", "_void"}
 _INSERT_FRAMING_RE = re.compile(r"\b(ecu|extreme close-up|insert)\b", re.I)
-_DEFAULT_BACK_CANON = (
-    "The person in Picture 1 is a 3D stand-in seen from behind: keep their exact pose, position and back-to-camera "
-    "orientation, with their face not visible; replace the 3D stand-in's skin, hair and clothes with real photographic "
-    "human skin, hair and woven fabric. Do not turn them toward the camera."
-)
+_DEFAULT_BACK_CANON = metaprompts.DEFAULT_BACK_CANON
 
-MODELS = {
-    "unet": "qwen_image_edit_2511_fp8mixed.safetensors",
-    "lightning": "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors",
-    "clip": "qwen_2.5_vl_7b_fp8_scaled.safetensors",
-    "vae": "qwen_image_vae.safetensors",
-}
+MODELS = dict(recipes.DEFAULT_MODELS)
 
 
 def graph(images, prompt, seed, prefix, size=(1280, 720), loras=(), models=None, denoise=1.0, steps=4,
-          cfg=1.0, lightning=True):
-    """images: ComfyUI input names, Picture 1 first. loras: [(file, strength), ...] stacked after Lightning.
-    denoise < 1 starts from Picture 1 itself instead of noise, which holds the board's framing and scale.
-    lightning=False is the hero route: base Qwen, no Lightning. Lightning turns the rounded gèlè into a flat disc."""
-    if len(images) > MAX_IMAGES:
-        raise ValueError(
-            f"TextEncodeQwenImageEditPlus accepts at most {MAX_IMAGES} images (Picture 1 + {MAX_IMAGES - 1} refs), "
-            f"got {len(images)}"
-        )
-    m = {**MODELS, **(models or {})}
-    w, h = size
-    g = {
-        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": m["unet"], "weight_dtype": "default"}},
-        "5": {"class_type": "CLIPLoader", "inputs": {"clip_name": m["clip"], "type": "qwen_image", "device": "default"}},
-        "6": {"class_type": "VAELoader", "inputs": {"vae_name": m["vae"]}},
-        "13": {"class_type": "EmptySD3LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
-        "15": {"class_type": "VAEDecode", "inputs": {"samples": ["14", 0], "vae": ["6", 0]}},
-        "16": {"class_type": "SaveImage", "inputs": {"images": ["15", 0], "filename_prefix": prefix}},
-    }
-    model = ["1", 0]
-    if lightning:
-        g["2"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": m["lightning"], "strength_model": 1}}
-        model = ["2", 0]
-    for i, (name, strength) in enumerate(loras):
-        g[f"7{i}"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": model, "lora_name": name, "strength_model": strength}}
-        model = [f"7{i}", 0]
-    g["3"] = {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": model, "shift": 3.1}}
-    g["4"] = {"class_type": "CFGNorm", "inputs": {"model": ["3", 0], "strength": 1}}
-    pos = {"clip": ["5", 0], "vae": ["6", 0], "prompt": prompt}
-    neg = {"clip": ["5", 0], "vae": ["6", 0], "prompt": ""}
-    for i, name in enumerate(images):
-        g[f"2{i}"] = {"class_type": "LoadImage", "inputs": {"image": name}}
-        pos[f"image{i + 1}"] = neg[f"image{i + 1}"] = [f"2{i}", 0]
-    g["9"] = {"class_type": "TextEncodeQwenImageEditPlus", "inputs": pos}
-    g["10"] = {"class_type": "TextEncodeQwenImageEditPlus", "inputs": neg}
-    for n, src in (("11", "9"), ("12", "10")):
-        g[n] = {"class_type": "FluxKontextMultiReferenceLatentMethod",
-                "inputs": {"conditioning": [src, 0], "reference_latents_method": "index_timestep_zero"}}
-    g["14"] = {"class_type": "KSampler", "inputs": {"model": ["4", 0], "positive": ["11", 0], "negative": ["12", 0],
-                                                    "latent_image": ["13", 0], "seed": seed, "steps": steps, "cfg": cfg,
-                                                    "sampler_name": "euler", "scheduler": "simple", "denoise": denoise}}
-    if denoise < 1:
-        g["17"] = {"class_type": "ImageScale", "inputs": {"image": ["20", 0], "upscale_method": "lanczos",
-                                                          "width": w, "height": h, "crop": "center"}}
-        g["18"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["17", 0], "vae": ["6", 0]}}
-        g["14"]["inputs"]["latent_image"] = ["18", 0]
-        del g["13"]
-    return g
+          cfg=1.0, lightning=True, workflow="qwen_edit_v1", project=None):
+    """Build a ComfyUI still graph via the versioned recipe loader (defaults to `qwen_edit_v1`).
+    images: ComfyUI input names, Picture 1 first. loras: [(file, strength), ...] stacked after Lightning.
+    denoise < 1 starts from Picture 1 itself instead of noise, holding the board's framing and scale."""
+    return recipes.build(
+        workflow,
+        project=project,
+        images=images,
+        prompt=prompt,
+        seed=seed,
+        prefix=prefix,
+        size=size,
+        loras=loras,
+        models=models,
+        denoise=denoise,
+        steps=steps,
+        cfg=cfg,
+        lightning=lightning,
+    )
 
 
 GREY = (140, 140, 140)
@@ -111,7 +70,7 @@ def faceless_render(project, render_path, matte_path=None):
 
 
 def face_detail(project, comfy, still_path, face_ref, loras, seed, prefix, size=1024, denoise=0.82, max_turn=25.0, render_path=None):
-    """Detailer for medium/wide shots where Lola's face is a small fraction of the frame: crop around her face,
+    """Detailer for medium/wide shots where the cast subject's face is a small fraction of the frame: crop around the face,
     repaint the head at 1024 px with the locked anchor and LoRA, and keep whichever of before/after scores higher."""
     from pathlib import Path
     from PIL import Image, ImageDraw, ImageFilter, ImageStat
@@ -126,7 +85,7 @@ def face_detail(project, comfy, still_path, face_ref, loras, seed, prefix, size=
                 im_w, im_h = Image.open(still_path).size
                 rw, rh = Image.open(render_path).size
                 rx0, ry0, rx1, ry1 = rinfo["bbox"]
-                # Tiny faces on the board are set dressing (the shelf photograph), not Lola.
+                # Ignore tiny faces on the board that belong to background set dressing rather than foreground cast.
                 if (ry1 - ry0) >= rh * 0.08:
                     before = {"bbox": [int(rx0 * im_w / rw), int(ry0 * im_h / rh), int(rx1 * im_w / rw), int(ry1 * im_h / rh)],
                               "sim": 0.0, "yaw": None}
@@ -185,16 +144,21 @@ def face_detail(project, comfy, still_path, face_ref, loras, seed, prefix, size=
               "Keep the head angle, expression, warm evening lighting, colour and focus of Picture 1 exactly; change "
               "nothing else.")
     d = 1.0 if blank else denoise
-    g = graph([cname, rname], prompt, seed, f"{prefix}_fp", size=(size, size), loras=loras, denoise=d)
-    if d >= 1:
-        g["17"] = {"class_type": "ImageScale", "inputs": {"image": ["20", 0], "upscale_method": "lanczos",
-                                                          "width": size, "height": size, "crop": "center"}}
-        g["18"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["17", 0], "vae": ["6", 0]}}
-        del g["13"]
-    g["33"] = {"class_type": "LoadImageMask", "inputs": {"image": mname, "channel": "red"}}
-    g["34"] = {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["18", 0], "mask": ["33", 0]}}
-    g["35"] = {"class_type": "DifferentialDiffusion", "inputs": {"model": ["4", 0], "strength": 1.0}}
-    g["14"]["inputs"].update({"latent_image": ["34", 0], "model": ["35", 0]})
+    g = recipes.build(
+        "qwen_masked_inpaint_v1",
+        project=project,
+        images=[cname, rname],
+        mask_image=mname,
+        prompt=prompt,
+        seed=seed,
+        prefix=f"{prefix}_fp",
+        size=(size, size),
+        loras=loras,
+        denoise=d,
+        steps=4,
+        cfg=1.0,
+        lightning=True,
+    )
     comfy.free()
     res = comfy.run(g)
     comfy.fetch(res, alt, node="16")
@@ -227,91 +191,140 @@ def face_detail(project, comfy, still_path, face_ref, loras, seed, prefix, size=
     alt.unlink(missing_ok=True)
 
 
-def faceless_mannequin(unit):
-    """No one is in the shot, and the head on the mannequin is not a face to replace."""
-    return not unit.cast and unit.data.get("face_visible", True) is False
-
-
-def keep_authored_still(unit):
-    """3.09 and 4.01 already name their own pictures. Other faceless shots use the locked outfit."""
-    return bool(unit.data.get("still_keep"))
-
-
-def mannequin_prompt(unit):
-    """The 3.06 still, with this shot's own framing and picture. Picture 2 is the locked outfit."""
-    framing = " ".join(str(unit.data.get("framing") or "").split())
-    return (
-        "Picture 1 is the camera, the room, the bronze arch and the matte-white faceless mannequin. Its head is "
-        "bare. There is one glowing white ring. Do not add another ring or a halo. " + framing + " "
-        "Picture 2 is the exact cloth, a reference only. Do not copy its background, its body, its grey face, or "
-        "its jewellery. Copy its cloth onto the mannequin in Picture 1. Picture 3 is the gèlè only: the wrap on the "
-        "mannequin is that cloth, with those pleats and that side volume. Do not copy Picture 3's grey oval, "
-        "earrings, or necklace. The gèlè is not a flat disc and not a cap of even horizontal gold rings. "
-        "The bodice is Picture 2's off-shoulder indigo with pale-blue àdìrẹ flounces. The wrapper is Picture 2's "
-        "indigo and pale-blue leaf àdìrẹ, knotted at the left hip, with the dark pleated gold-thread fall. "
-        "The mannequin stays the matte-white faceless dress form from Picture 1: no skin, no face, no person, "
-        "no earrings, no necklace. Photoreal cloth, no text."
-    )
-
-
-def gele_plate(project, outfit):
-    """The gèlè from the locked outfit, cropped so the still copies those pleats rather than a flat disc."""
-    from PIL import Image
-    dst = project.root / ".media-cooker" / "tmp" / "locked_gele.png"
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    im = Image.open(outfit).convert("RGB")
-    w, h = im.size
-    im.crop((int(w * 0.34), 0, int(w * 0.66), int(h * 0.22))).save(dst)
+def _render_blocking_pass(project, unit, state, render, pass_name: str) -> Path:
+    """Resolve or render a named blocking pass (e.g. `bare`) for Picture 1 when newer than board preview."""
+    from .. import blocking
+    dst = render.with_name(f"{unit.id}_{state}_{pass_name}.png")
+    if dst.is_file() and dst.stat().st_mtime >= render.stat().st_mtime:
+        return dst
+    blocking.render(project, [unit], passes=(pass_name,))
+    if not dst.is_file():
+        raise FileNotFoundError(f"{dst.name} was not rendered by blocking pass {pass_name!r}")
     return dst
 
 
-def _bare_preview(project, unit, state, render):
-    """Picture 1 with the stand-in gèlè hidden. Kept when it is newer than the board preview."""
-    from .. import blocking
-    bare = render.with_name(f"{unit.id}_{state}_bare.png")
-    if bare.is_file() and bare.stat().st_mtime >= render.stat().st_mtime:
-        return bare
-    blocking.render(project, [unit], passes=("bare",))
-    if not bare.is_file():
-        raise FileNotFoundError(f"{bare.name} was not rendered")
-    return bare
+def _stage_recipe_image(project, comfy, unit, state, render: Path, spec: dict, idx: int) -> str:
+    """Resolve and stage one image slot declared in a project recipe (`metaprompts/stills.yaml`)."""
+    from PIL import Image
+    role = str(spec.get("role") or ("blocking" if idx == 0 else "asset")).strip()
+    if role == "blocking":
+        pass_name = str(spec.get("pass") or "").strip()
+        src = _render_blocking_pass(project, unit, state, render, pass_name) if pass_name else render
+        stage_name = spec.get("stage_name") or f"fk_{unit.id}_{state}.png"
+        return comfy.stage(src, str(stage_name))
+    rel = str(spec.get("path") or "").strip()
+    if not rel:
+        raise ValueError(f"{unit.id}: recipe image #{idx + 1} needs a `path`")
+    src = project.root / rel
+    if not src.is_file():
+        raise FileNotFoundError(f"{rel} is missing (required by project still recipe)")
+    crop = spec.get("crop")
+    if isinstance(crop, (list, tuple)) and len(crop) == 4:
+        x0, y0, x1, y1 = [float(v) for v in crop]
+        im = Image.open(src).convert("RGB")
+        w, h = im.size
+        box = (
+            int(round(x0 * w)) if x0 <= 1.0 else int(round(x0)),
+            int(round(y0 * h)) if y0 <= 1.0 else int(round(y0)),
+            int(round(x1 * w)) if x1 <= 1.0 else int(round(x1)),
+            int(round(y1 * h)) if y1 <= 1.0 else int(round(y1)),
+        )
+        tmp_name = str(spec.get("tmp_name") or f"recipe_crop_{idx}_{src.stem}.png")
+        dst = project.root / ".media-cooker" / "tmp" / tmp_name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        im.crop(box).save(dst)
+        src = dst
+    stage_name = str(spec.get("stage_name") or f"fk_{src.stem}.png")
+    return comfy.stage(src, stage_name)
+
+
+def _prepare_project_recipe(project, comfy, unit, state, render: Path, recipe_name: str, recipe: dict):
+    """Prepare images, prompt, and workflow parameters for a project-declared recipe in `metaprompts/stills.yaml`."""
+    req_any = recipe.get("require_any_field") or []
+    if req_any and not any(str(unit.data.get(k) or "").strip() for k in req_any):
+        raise ValueError(
+            f"{unit.id} (recipe {recipe_name!r}) needs at least one of {req_any} in shot.yaml"
+        )
+    blocking_pass = str(recipe.get("blocking_pass") or "").strip()
+    pic1 = _render_blocking_pass(project, unit, state, render, blocking_pass) if blocking_pass else render
+    raw_images = recipe.get("images") or []
+    images: list[str] = []
+    if raw_images and str(raw_images[0].get("role") or "") == "blocking":
+        for idx, item in enumerate(raw_images):
+            images.append(_stage_recipe_image(project, comfy, unit, state, render, item, idx))
+    else:
+        images.append(comfy.stage(pic1, f"fk_{unit.id}_{state}.png"))
+        for idx, item in enumerate(raw_images, start=1):
+            images.append(_stage_recipe_image(project, comfy, unit, state, render, item, idx))
+    max_imgs = int(recipe.get("max_images", MAX_IMAGES))
+    if len(images) > max_imgs:
+        raise ValueError(f"{unit.id}: recipe {recipe_name!r} staged {len(images)} images (max {max_imgs})")
+    template = str(recipe.get("prompt_template") or "").strip()
+    if not template:
+        raise ValueError(f"{unit.id}: recipe {recipe_name!r} has no prompt_template")
+    ctx = {
+        "framing": " ".join(str(unit.data.get("framing") or "").split()),
+        "picture": " ".join(str(unit.data.get("picture") or "").split()),
+        "still": " ".join(str((unit.data.get("still") or {}).get(state) or "").split()),
+        "style": _still_style(project, unit),
+        "shot": unit.shot,
+        "unit": unit.id,
+        "state": state,
+    }
+    prompt = metaprompts.render_template(template, ctx)
+    params = {
+        "workflow": str(recipe.get("workflow") or "qwen_edit_v1"),
+        "denoise": float(recipe.get("denoise", 1.0)),
+        "lightning": bool(recipe.get("lightning", False)),
+        "steps": int(recipe.get("steps", 4 if recipe.get("lightning") else 20)),
+        "cfg": float(recipe.get("cfg", 1.0 if recipe.get("lightning") else 3.0)),
+    }
+    return images, prompt, params
 
 
 def generate(project, comfy, unit, state, seeds, out_dir):
-    """Candidates for one unit state: <out_dir>/<unit>_<state>_s<seed>.png. The prompt is the unit's still text
-    after the cast canon; Picture 1 is the unit's lit blocking frame.
+    """Candidates for one unit state: <out_dir>/<unit>_<state>_s<seed>.png.
 
-    A faceless mannequin shot without still_keep does not use the card's still text, still_refs, or still_denoise.
-    Those fields are how the stand-in costume was being kept. Picture 2 is the locked outfit and denoise is 1.
+    Route priority (explicit opt-in only):
+      1. Project-declared recipe in `<project>/metaprompts/stills.yaml` (matched by `still_recipe` or `when:`)
+      2. Stage-1 clean room plate + Stage-2 masked cast pass (`still_subject_pass.stage1: plate`)
+      3. Standard authored still (`still.<state>` + cast refs + `still_refs`)
     """
     render = from_still(project, unit, state) or unit.folder / "blocking" / f"{unit.id}_{state}_preview.png"
     if not render.is_file():
         raise FileNotFoundError(f"{render}: run cooker block {unit.shot} first")
     matte = unit.folder / "blocking" / f"{unit.id}_{state}_matte.png"
-    locked = faceless_mannequin(unit) and not keep_authored_still(unit)
-    if locked:
-        outfit = project.root / LOCKED_OUTFIT
-        if not outfit.is_file():
-            raise FileNotFoundError(f"{LOCKED_OUTFIT} is missing; the mannequin still has no costume plate")
-        if not (str(unit.data.get("framing") or "").strip() or str(unit.data.get("picture") or "").strip()):
-            raise ValueError(f"{unit.id} needs a framing or a picture; Cooker builds the still prompt from those")
-        bare = _bare_preview(project, unit, state, render)
-        gele = gele_plate(project, outfit)
-        images = [comfy.stage(bare, f"fk_{unit.id}_{state}.png"),
-                  comfy.stage(outfit, "fk_outfit_hero_faceless.png"),
-                  comfy.stage(gele, "fk_locked_gele.png")]
-        prompt = mannequin_prompt(unit)
+    size = tuple(unit.data.get("still_size", project.config.get("working_size", (1280, 720))))
+    subj_spec = _subject_pass_spec(unit, state)
+    _validate_preserve(project, unit, state, render)
+    _validate_subject_pass(project, unit, state, size=size)
+    use_stage1_plate = bool(subj_spec and (subj_spec.get("stage1") == "plate" or subj_spec.get("use_plate")))
+    recipe_hit = metaprompts.resolve_still_recipe(project, unit, state)
+    subject_loras = []
+    recipe_params = None
+    if recipe_hit is not None:
+        recipe_name, recipe = recipe_hit
+        images, prompt, recipe_params = _prepare_project_recipe(project, comfy, unit, state, render, recipe_name, recipe)
         loras, face_anchor = [], None
-        print(f"COOKER STILL ROUTE locked {LOCKED_OUTFIT}", flush=True)
+        print(f"COOKER STILL ROUTE recipe:{recipe_name} workflow={recipe_params['workflow']}", flush=True)
+    elif use_stage1_plate:
+        plate_path = _resolve_stage1_plate(project, unit, state, subj_spec)
+        images, loras, subject_loras, face_anchor, prompt = _authored_plate_stage1(project, comfy, unit, state, plate_path, subj_spec)
+        print(f"COOKER STILL ROUTE stage1_plate {project.rel(plate_path)}", flush=True)
     else:
         images, loras, face_anchor, prompt = _authored(project, comfy, unit, state, render, matte)
-    _validate_preserve(project, unit, state, render)
+        subject_loras = list(loras)
     made = []
     for seed in seeds:
         comfy.free()
-        if locked:
-            denoise, steps, cfg, lightning = 1.0, 20, 3.0, False
+        if recipe_params is not None:
+            workflow = recipe_params["workflow"]
+            denoise = recipe_params["denoise"]
+            steps = recipe_params["steps"]
+            cfg = recipe_params["cfg"]
+            lightning = recipe_params["lightning"]
         else:
+            workflow = str(unit.data.get("still_workflow", project.config.get("still_workflow", "qwen_edit_v1")))
             denoise = unit.data.get("still_denoise", project.config.get("still_denoise", 1.0))
             if isinstance(denoise, dict):
                 denoise = denoise.get(state, denoise.get("default", 1.0))
@@ -332,16 +345,450 @@ def generate(project, comfy, unit, state, seeds, out_dir):
             cfg = float(cfg)
         size = tuple(unit.data.get("still_size", project.config.get("working_size", (1280, 720))))
         result = comfy.run(graph(images, prompt, seed, f"cooker/{unit.id}_{state}", size, loras,
-                                 denoise=denoise, steps=steps, cfg=cfg, lightning=lightning))
+                                 denoise=denoise, steps=steps, cfg=cfg, lightning=lightning,
+                                 workflow=workflow, project=project))
         dst = comfy.fetch(result, out_dir / f"{unit.id}_{state}_s{seed}.png", node="16")
         if guards.void(dst):
             continue
+        if subj_spec:
+            subject_detail(project, comfy, dst, unit, state, subject_loras, seed, f"cooker/{unit.id}_{state}_s{seed}")
         if face_anchor and unit.data.get("face_visible", True):
-            face_detail(project, comfy, dst, face_anchor, loras, seed, f"cooker/{unit.id}_{state}_s{seed}", render_path=render)
+            face_detail(project, comfy, dst, face_anchor, subject_loras, seed, f"cooker/{unit.id}_{state}_s{seed}", render_path=render)
         preserve_locked_print(project, unit, state, dst, render)
         made.append(dst)
         print("COOKER STILL", made[-1], flush=True)
     return made, prompt
+
+
+def _subject_pass_spec(unit, state: str) -> dict | None:
+    """Resolve optional two-stage masked subject repaint config (`still_subject_pass`) for one state."""
+    raw = unit.data.get("still_subject_pass")
+    if not isinstance(raw, dict):
+        return None
+    if state in raw and isinstance(raw[state], dict):
+        spec = raw[state]
+    elif "default" in raw and isinstance(raw["default"], dict):
+        spec = raw["default"]
+    elif any(k in raw for k in ("box", "crop", "cast_ref", "denoise", "prompt", "matte", "mask_mode", "stage1", "use_plate", "enabled")):
+        spec = raw
+    else:
+        return None
+    if spec.get("enabled") is False:
+        return None
+    return spec
+
+
+def _resolve_box_px(box, size: tuple[int, int]) -> tuple[int, int, int, int]:
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        raise ValueError(f"box must be [x0, y0, x1, y1], got {box!r}")
+    vals = [float(v) for v in box]
+    w, h = size
+    if all(0.0 <= v <= 1.0 for v in vals):
+        x0, y0 = int(round(vals[0] * w)), int(round(vals[1] * h))
+        x1, y1 = int(round(vals[2] * w)), int(round(vals[3] * h))
+    else:
+        x0, y0, x1, y1 = (int(round(v)) for v in vals)
+    x0, y0 = max(0, min(w - 1, x0)), max(0, min(h - 1, y0))
+    x1, y1 = max(x0 + 1, min(w, x1)), max(y0 + 1, min(h, y1))
+    if (x1 - x0) < 16 or (y1 - y0) < 16:
+        raise ValueError(f"box too small at {size}: {(x0, y0, x1, y1)}")
+    return (x0, y0, x1, y1)
+
+
+def _resolve_subject_ref(project, unit, spec: dict) -> Path | None:
+    explicit = spec.get("cast_ref")
+    if isinstance(explicit, str) and ("/" in explicit or explicit.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))):
+        return project.root / explicit
+    face_visible = unit.data.get("face_visible", True) is not False
+    costume = unit.data.get("costume", unit.parent.get("costume"))
+    cast_cfg = project.config.get("cast") or {}
+    for who in unit.cast:
+        c = cast_cfg.get(who)
+        if not isinstance(c, dict):
+            continue
+        refs = c.get("references", {})
+        if isinstance(refs, dict):
+            if isinstance(explicit, str) and explicit in refs:
+                picked = refs[explicit]
+            elif not face_visible:
+                picked = refs.get("back") or refs.get(costume) or refs.get("default")
+            else:
+                picked = refs.get(costume) or refs.get("default")
+            if isinstance(picked, list):
+                picked = picked[0] if picked else None
+            if isinstance(picked, str) and picked:
+                return project.root / picked
+        elif isinstance(refs, str) and refs:
+            return project.root / refs
+    return None
+
+
+def _resolve_stage1_plate(project, unit, state: str, spec: dict) -> Path:
+    explicit = spec.get("stage1_plate")
+    if isinstance(explicit, str) and explicit.strip():
+        return project.root / explicit.strip()
+    return unit.folder / "blocking" / f"{unit.id}_{state}_plate.png"
+
+
+def _stage1_plate_prompt(project, unit, state: str, spec: dict) -> str:
+    custom = str(spec.get("stage1_prompt") or "").strip()
+    if custom:
+        body = custom
+    else:
+        stills_cfg = metaprompts.load_stills_config(project)
+        body = str(stills_cfg.get("default_stage1_plate_prompt") or metaprompts.DEFAULT_STAGE1_PLATE_PROMPT).strip()
+    style = re.sub(r"\bOne person only\.?\s*", "", _still_style(project, unit), flags=re.I).strip()
+    return " ".join(x for x in (body, style) if x)
+
+
+def _authored_plate_stage1(project, comfy, unit, state: str, plate_path: Path, spec: dict):
+    """Stage 1 on a clean room plate (without cast proxy): runs without cast LoRAs, cast triggers, or cast refs
+    so Stage 1 renders a 100% clean photographic room + props with zero proxy ghost behind the Stage 2 subject."""
+    images = [comfy.stage(plate_path, f"fk_{unit.id}_{state}_plate.png")]
+    refs = unit.data.get("still_refs", [])
+    if isinstance(refs, dict):
+        refs = refs.get(state) or []
+    for i, ref in enumerate(refs):
+        images.append(comfy.stage(project.root / ref, f"fk_{unit.id}_ref{i}.png"))
+    if len(images) > MAX_IMAGES:
+        raise ValueError(f"{unit.id}: {len(images)} Stage-1 plate images exceeds Qwen's {MAX_IMAGES}-image limit")
+    # Collect cast LoRAs + face anchor strictly for Stage 2 (subject_detail / face_detail), NOT Stage 1.
+    subject_loras = []
+    face_anchor = None
+    face_visible = unit.data.get("face_visible", True) is not False
+    costume = unit.data.get("costume", unit.parent.get("costume"))
+    for who in unit.cast:
+        c = (project.config.get("cast") or {}).get(who) or {}
+        if c.get("lora"):
+            strength = unit.data.get("still_lora_strength", c.get("lora_strength", 1.0))
+            if isinstance(strength, dict):
+                strength = strength.get(state, strength.get("default", c.get("lora_strength", 1.0)))
+            subject_loras.append((c["lora"], float(strength)))
+        if face_visible and face_anchor is None:
+            crefs = c.get("references", {})
+            if isinstance(crefs, dict):
+                picked = crefs.get(costume) or crefs.get("default")
+                if isinstance(picked, list):
+                    picked = picked[0] if picked else None
+                if isinstance(picked, str) and picked:
+                    face_anchor = project.root / picked
+            elif isinstance(crefs, str) and crefs:
+                face_anchor = project.root / crefs
+    prompt = _stage1_plate_prompt(project, unit, state, spec)
+    return images, [], subject_loras, face_anchor, prompt
+
+
+def _validate_subject_pass(project, unit, state: str, size: tuple[int, int] = (1280, 720)) -> dict | None:
+    """Validate still_subject_pass coordinates, optional stage1 clean plate, and cast reference before ComfyUI runs."""
+    spec = _subject_pass_spec(unit, state)
+    if spec is None:
+        return None
+    if not unit.cast:
+        raise ValueError(f"{unit.id} still_subject_pass requires at least one character in cast")
+    ref = _resolve_subject_ref(project, unit, spec)
+    if ref is None or not ref.is_file():
+        raise FileNotFoundError(
+            f"{unit.id} still_subject_pass cast reference missing ({ref}); configure cast.<who>.references or still_subject_pass.cast_ref"
+        )
+    stage1_plate_rel = None
+    if spec.get("stage1") == "plate" or spec.get("use_plate"):
+        plate = _resolve_stage1_plate(project, unit, state, spec)
+        if not plate.is_file():
+            raise FileNotFoundError(
+                f"{unit.id} still_subject_pass.stage1=plate missing ({plate}); run `cooker block {unit.shot} --passes plate_cycles`"
+            )
+        stage1_plate_rel = project.rel(plate)
+    if spec.get("box"):
+        bx = _resolve_box_px(spec["box"], size)
+    else:
+        matte = unit.folder / "blocking" / f"{unit.id}_{state}_matte.png"
+        if not matte.is_file():
+            raise FileNotFoundError(
+                f"{unit.id} still_subject_pass needs `box: [x0, y0, x1, y1]` or blocking/{matte.name}"
+            )
+        bx = None
+    if spec.get("crop"):
+        cx = _resolve_box_px(spec["crop"], size)
+        if bx is not None and (cx[0] > bx[0] or cx[1] > bx[1] or cx[2] < bx[2] or cx[3] < bx[3]):
+            raise ValueError(f"{unit.id} still_subject_pass.crop {cx} must enclose box {bx}")
+    out = {"cast_ref": project.rel(ref), "spec": spec}
+    if stage1_plate_rel:
+        out["stage1_plate"] = stage1_plate_rel
+    return out
+
+
+def _matte_bbox_px(matte_path: Path, size: tuple[int, int]) -> tuple[int, int, int, int] | None:
+    from PIL import Image
+    m = Image.open(matte_path).convert("L").resize(size, Image.NEAREST)
+    w, h = size
+    mp = m.load()
+    x0, y0, x1, y1, hits = w, h, 0, 0, 0
+    for y in range(h):
+        for x in range(w):
+            if mp[x, y] > 128:
+                hits += 1
+                if x < x0: x0 = x
+                if y < y0: y0 = y
+                if x > x1: x1 = x
+                if y > y1: y1 = y
+    if hits < 256 or x1 <= x0 + 16 or y1 <= y0 + 16:
+        return None
+    return (x0, y0, x1 + 1, y1 + 1)
+
+
+def _feathered_box_mask(crop_size: tuple[int, int], rel_box: tuple[int, int, int, int], feather: int = 22):
+    """Build an L mask for rel_box inside crop_size, keeping image-border edges un-feathered to avoid edge fade."""
+    from PIL import Image, ImageDraw, ImageFilter
+    cw, ch = crop_size
+    x0, y0, x1, y1 = rel_box
+    pad = max(4, int(feather) * 2)
+    ex0 = 0 if x0 <= 4 else x0 + pad
+    ey0 = 0 if y0 <= 4 else y0 + pad
+    ex1 = cw + 2 * pad if x1 >= cw - 4 else x1 + pad
+    ey1 = ch + 2 * pad if y1 >= ch - 4 else y1 + pad
+    canvas = Image.new("L", (cw + 2 * pad, ch + 2 * pad), 0)
+    radius = max(8, min(ex1 - ex0, ey1 - ey0) // 10)
+    ImageDraw.Draw(canvas).rounded_rectangle((ex0, ey0, ex1, ey1), radius=radius, fill=255)
+    if feather > 0:
+        canvas = canvas.filter(ImageFilter.GaussianBlur(radius=float(feather)))
+    return canvas.crop((pad, pad, pad + cw, pad + ch))
+
+
+def _default_subject_prompt(project, unit, state: str) -> str:
+    face_visible = unit.data.get("face_visible", True) is not False
+    costume = unit.data.get("costume", unit.parent.get("costume"))
+    cast_cfg = project.config.get("cast") or {}
+    stills_cfg = metaprompts.load_stills_config(project)
+    front_default = str(stills_cfg.get("default_subject_prompt_front") or metaprompts.DEFAULT_SUBJECT_PROMPT_FRONT).strip()
+    back_default = str(stills_cfg.get("default_subject_prompt_back") or metaprompts.DEFAULT_SUBJECT_PROMPT_BACK).strip()
+    bits = []
+    for who in unit.cast:
+        c = cast_cfg.get(who) or {}
+        if c.get("trigger"):
+            bits.append(str(c["trigger"]).strip())
+        tok = (c.get("tokens") or {}).get(costume)
+        if tok:
+            bits.append(str(tok).strip())
+        if face_visible:
+            bits.append(front_default)
+            if (c.get("costumes") or {}).get(costume):
+                bits.append(str(c["costumes"][costume]).strip())
+        else:
+            bits.append(back_default)
+            if c.get("canon_back"):
+                bits.append(str(c["canon_back"]).strip())
+            if (c.get("costumes_back") or {}).get(costume):
+                bits.append(str(c["costumes_back"][costume]).strip())
+    return " ".join(b for b in bits if b)
+
+
+def subject_detail(project, comfy, still_path, unit, state, loras, seed, prefix):
+    """Two-stage masked cast repaint: crops around the cast character (leaving mannequins/props outside the mask
+    and crop), optionally blurs out the boxy 3D proxy silhouette inside the core mask, and repaints ONLY inside
+    the feathered subject mask using Picture 2 = locked cast reference + cast LoRA via DifferentialDiffusion."""
+    from PIL import Image, ImageFilter
+
+    spec = _subject_pass_spec(unit, state)
+    if spec is None:
+        return
+    still_path = Path(still_path)
+    if not still_path.is_file():
+        return
+    im = Image.open(still_path).convert("RGB")
+    w, h = im.size
+    ref = _resolve_subject_ref(project, unit, spec)
+    if ref is None or not ref.is_file():
+        raise FileNotFoundError(f"{unit.id} still_subject_pass cast ref missing: {ref}")
+
+    if spec.get("box"):
+        bx0, by0, bx1, by1 = _resolve_box_px(spec["box"], (w, h))
+    else:
+        matte = unit.folder / "blocking" / f"{unit.id}_{state}_matte.png"
+        found = _matte_bbox_px(matte, (w, h)) if matte.is_file() else None
+        if found is None:
+            raise ValueError(f"{unit.id} still_subject_pass has no valid box or matte")
+        bx0, by0, bx1, by1 = found
+
+    if spec.get("crop"):
+        cx0, cy0, cx1, cy1 = _resolve_box_px(spec["crop"], (w, h))
+    else:
+        bw, bh = bx1 - bx0, by1 - by0
+        cx0 = max(0, bx0 - int(bw * 0.28))
+        cy0 = max(0, by0 - int(bh * 0.16))
+        cx1 = min(w, bx1 + int(bw * 0.28))
+        cy1 = min(h, by1 + int(bh * 0.10))
+
+    crop_box = (cx0, cy0, cx1, cy1)
+    crop_w, crop_h = cx1 - cx0, cy1 - cy0
+    max_side = int(spec.get("size", 1024))
+    scale = max_side / float(max(crop_w, crop_h))
+    cw = max(256, int(round((crop_w * scale) / 16.0)) * 16)
+    ch = max(256, int(round((crop_h * scale) / 16.0)) * 16)
+
+    sx, sy = cw / float(crop_w), ch / float(crop_h)
+    rel_box = (
+        int(round((bx0 - cx0) * sx)),
+        int(round((by0 - cy0) * sy)),
+        int(round((bx1 - cx0) * sx)),
+        int(round((by1 - cy0) * sy)),
+    )
+    feather = int(spec.get("feather", 22))
+    matte_path = unit.folder / "blocking" / f"{unit.id}_{state}_matte.png"
+    use_matte = (spec.get("mask_mode") == "matte") or (not spec.get("box") and matte_path.is_file())
+    raw_matte_big = None
+    if use_matte and matte_path.is_file():
+        m_full = Image.open(matte_path).convert("L").resize((w, h), Image.NEAREST)
+        m_crop = m_full.crop(crop_box).resize((cw, ch), Image.NEAREST).point(lambda v: 255 if v > 128 else 0)
+        if spec.get("box"):
+            # Optional box with mask_mode=matte clips the Blender matte (e.g. trimming oversized 3D proxy elbows off a prop)
+            clip_m = Image.new("L", (cw, ch), 0)
+            from PIL import ImageDraw as _IDraw
+            _IDraw.Draw(clip_m).rectangle(rel_box, fill=255)
+            from PIL import ImageChops as _IChops
+            m_crop = _IChops.multiply(m_crop, clip_m)
+        raw_matte_big = m_crop
+        dilate_px = int(spec.get("dilate", 15))
+        # Pad downward when subject touches bottom edge so blur never fades the bottom border
+        pad = max(4, feather * 2 + dilate_px)
+        m_pad = Image.new("L", (cw + 2 * pad, ch + 2 * pad), 0)
+        m_pad.paste(m_crop, (pad, pad))
+        if rel_box[3] >= ch - 8:
+            bottom_strip = m_crop.crop((0, ch - 2, cw, ch)).resize((cw, pad), Image.NEAREST)
+            m_pad.paste(bottom_strip, (pad, pad + ch))
+        if dilate_px >= 3:
+            k = dilate_px if (dilate_px % 2 == 1) else (dilate_px + 1)
+            m_pad = m_pad.filter(ImageFilter.MaxFilter(k))
+        if feather > 0:
+            m_pad = m_pad.filter(ImageFilter.GaussianBlur(radius=float(feather)))
+        mask_big = m_pad.crop((pad, pad, pad + cw, pad + ch))
+    else:
+        mask_big = _feathered_box_mask((cw, ch), rel_box, feather=feather)
+
+    crop_orig = im.crop(crop_box)
+    crop_big = crop_orig.resize((cw, ch), Image.LANCZOS)
+
+    blank_mode = spec.get("blank_proxy", "blur")
+    if blank_mode in (True, "blur"):
+        # Destroy sharp 3D proxy sleeve/shoulder/hair edges inside the subject core while keeping room/mannequin sharp
+        if raw_matte_big is not None:
+            inner_mask = raw_matte_big.filter(ImageFilter.GaussianBlur(radius=max(4.0, feather * 0.5)))
+        else:
+            inner_mask = _feathered_box_mask(
+                (cw, ch),
+                (
+                    min(rel_box[2] - 16, rel_box[0] + max(12, feather)),
+                    min(rel_box[3] - 16, rel_box[1] + max(12, feather)),
+                    max(rel_box[0] + 16, rel_box[2] - max(12, feather)),
+                    rel_box[3] if rel_box[3] >= ch - 8 else max(rel_box[1] + 16, rel_box[3] - max(12, feather)),
+                ),
+                feather=max(10, feather // 2),
+            )
+        blur_r = float(spec.get("blur_radius", 28))
+        blurred = crop_big.filter(ImageFilter.GaussianBlur(radius=blur_r))
+        crop_in = Image.composite(blurred, crop_big, inner_mask)
+    elif blank_mode == "grey":
+        g_mask = raw_matte_big.copy() if raw_matte_big is not None else mask_big.copy()
+        erode_px = int(spec.get("erode_blank", 0))
+        if erode_px >= 3:
+            ek = erode_px if (erode_px % 2 == 1) else (erode_px + 1)
+            # Keep bottom-edge pixels un-eroded when subject exits bottom of frame
+            if rel_box[3] >= ch - 8:
+                epad = ek
+                gp = Image.new("L", (cw, ch + epad), 0)
+                gp.paste(g_mask, (0, 0))
+                gp.paste(g_mask.crop((0, ch - 2, cw, ch)).resize((cw, epad), Image.NEAREST), (0, ch))
+                g_mask = gp.filter(ImageFilter.MinFilter(ek)).crop((0, 0, cw, ch))
+            else:
+                g_mask = g_mask.filter(ImageFilter.MinFilter(ek))
+        g_mask = g_mask.filter(ImageFilter.GaussianBlur(radius=4.0))
+        crop_in = Image.composite(Image.new("RGB", (cw, ch), GREY), crop_big, g_mask)
+    else:
+        crop_in = crop_big
+
+    tmp_dir = project.root / ".media-cooker" / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    presubj = tmp_dir / f"{still_path.stem}_presubj.png"
+    im.save(presubj)
+
+    cpath = tmp_dir / f"{still_path.stem}_scrop.png"
+    mpath = tmp_dir / f"{still_path.stem}_smask.png"
+    alt = tmp_dir / f"{still_path.stem}_sp.png"
+    crop_in.save(cpath)
+    mask_big.convert("RGB").save(mpath)
+
+    cname = comfy.stage(cpath, f"fk_scrop_{still_path.stem}.png")
+    mname = comfy.stage(mpath, f"fk_smask_{still_path.stem}.png")
+    rname = comfy.stage(ref, f"fk_sref_{ref.stem}.png")
+
+    lightning = bool(spec.get("lightning", False))
+    steps = int(spec.get("steps", 4 if lightning else 20))
+    cfg = float(spec.get("cfg", 1.0 if lightning else 3.5))
+    denoise = float(spec.get("denoise", 1.0 if blank_mode else 0.92))
+
+    stage2_loras = list(loras)
+    if spec.get("lora_strength") is not None and stage2_loras:
+        ls = float(spec["lora_strength"])
+        stage2_loras = [(name, ls) for name, _ in stage2_loras]
+
+    custom_prompt = str(spec.get("prompt") or "").strip()
+    if custom_prompt:
+        trig_bits = []
+        costume = unit.data.get("costume", unit.parent.get("costume"))
+        for who in unit.cast:
+            c = (project.config.get("cast") or {}).get(who) or {}
+            if c.get("trigger"):
+                trig_bits.append(str(c["trigger"]).strip())
+            if (c.get("tokens") or {}).get(costume):
+                trig_bits.append(str(c["tokens"][costume]).strip())
+        prompt = " ".join(x for x in (*trig_bits, custom_prompt) if x)
+    else:
+        prompt = _default_subject_prompt(project, unit, state)
+
+    def _run_stage2(s_seed: int):
+        workflow_name = str(spec.get("workflow") or "qwen_masked_inpaint_v1")
+        g = recipes.build(
+            workflow_name,
+            project=project,
+            images=[cname, rname],
+            mask_image=mname,
+            prompt=prompt,
+            seed=s_seed,
+            prefix=f"{prefix}_subj",
+            size=(cw, ch),
+            loras=stage2_loras,
+            denoise=denoise,
+            steps=steps,
+            cfg=cfg,
+            lightning=lightning,
+        )
+        comfy.free()
+        res = comfy.run(g)
+        comfy.fetch(res, alt, node="16")
+        return Image.open(alt).convert("RGB")
+
+    def _is_void_image(img) -> bool:
+        from PIL import ImageStat
+        st = ImageStat.Stat(img)
+        return max(st.mean) < 12 or max(st.stddev) < 4
+
+    rep_raw = _run_stage2(int(seed) + 1000)
+    if _is_void_image(rep_raw):
+        print(f"COOKER SUBJECT_PASS VOID {still_path}: Stage 2 returned black/flat (fp8 NaN); retrying once", flush=True)
+        comfy.free(unload=True)
+        rep_raw = _run_stage2(int(seed) + 1007)
+        if _is_void_image(rep_raw):
+            for tmp_f in (cpath, mpath, alt):
+                tmp_f.unlink(missing_ok=True)
+            raise RuntimeError(f"{unit.id} still_subject_pass Stage 2 returned black/flat twice (fp8 NaN); lower cfg or retry")
+
+    rep = rep_raw.resize((crop_w, crop_h), Image.LANCZOS)
+    mask_back = mask_big.resize((crop_w, crop_h), Image.LANCZOS)
+    out = im.copy()
+    out.paste(Image.composite(rep, crop_orig, mask_back), (cx0, cy0))
+    out.save(still_path)
+    for tmp_f in (cpath, mpath, alt):
+        tmp_f.unlink(missing_ok=True)
+    print(f"COOKER SUBJECT_PASS {still_path} box={rel_box} ref={project.rel(ref)}", flush=True)
 
 
 def _preserve_spec(project, unit, state, render):
@@ -355,7 +802,7 @@ def _preserve_spec(project, unit, state, render):
     id_path = project.root / spec["id"]
     src_rel = spec.get("source")
     src_path = project.root / src_rel if src_rel else Path(render)
-    return id_path, src_path, src_rel
+    return id_path, src_path, src_rel, spec
 
 
 def _validate_preserve(project, unit, state, render):
@@ -363,7 +810,7 @@ def _validate_preserve(project, unit, state, render):
     resolved = _preserve_spec(project, unit, state, render)
     if resolved is None:
         return
-    id_path, src_path, src_rel = resolved
+    id_path, src_path, src_rel, spec = resolved
     if src_rel:
         parts = set(Path(src_rel).parts)
         bad = parts & _BAD_PRESERVE_DIRS
@@ -379,17 +826,19 @@ def _validate_preserve(project, unit, state, render):
     if not src_path.is_file():
         raise FileNotFoundError(f"{unit.id} still_preserve.{state}.source is missing ({src_path})")
     from PIL import Image
+    color, tol = metaprompts.preserve_color(project, spec, unit)
+    target = metaprompts.parse_hex_color(color)
     id_im = Image.open(id_path).convert("RGB")
     ip = id_im.load()
     hits = sum(
         1
         for y in range(id_im.size[1])
         for x in range(id_im.size[0])
-        if ip[x, y][0] < 40 and ip[x, y][1] > 200 and ip[x, y][2] < 40
+        if metaprompts.color_matches(ip[x, y], target, tol=tol)
     )
     if hits < 64:
         raise ValueError(
-            f"{unit.id} still_preserve.{state}.id ({id_path.name}) has only {hits} green (#00FF00) mask pixels (<64)"
+            f"{unit.id} still_preserve.{state}.id ({id_path.name}) has only {hits} {color} mask pixels (<64)"
         )
 
 
@@ -449,12 +898,12 @@ def _find_preserve_shift(src, still, bbox: tuple[int, int, int, int], max_shift:
 
 
 def preserve_locked_print(project, unit, state, still_path, render):
-    """Paste the board's photograph print back through an ID matte (#00FF00). The locked Native-woman plate
-    must never be regenerated (IMPLEMENTATION_PLAN); Qwen otherwise rewrites the face and caption.
+    """Paste a locked graphic/print region from `source` (defaulting to the board preview) back through a
+    color-keyed ID matte (default `#00FF00`, configurable via `color: "#RRGGBB"`).
 
     shot.yaml:
       still_preserve:
-        end: {id: shots/1.06/blocking/1.06_end_id.png}   # source defaults to this state's board preview
+        end: {id: shots/<shot>/blocking/<unit>_end_id.png}   # source defaults to this state's board preview
     """
     from PIL import Image, ImageFilter
 
@@ -462,11 +911,12 @@ def preserve_locked_print(project, unit, state, still_path, render):
     if resolved is None or not Path(still_path).is_file():
         return
     _validate_preserve(project, unit, state, render)
-    id_path, src_path, _ = resolved
+    id_path, src_path, _, spec = resolved
+    color, tol = metaprompts.preserve_color(project, spec, unit)
+    target = metaprompts.parse_hex_color(color)
     still = Image.open(still_path).convert("RGB")
     src = Image.open(src_path).convert("RGB").resize(still.size, Image.LANCZOS)
     id_im = Image.open(id_path).convert("RGB").resize(still.size, Image.NEAREST)
-    # layout.py photo id colour is #00FF00
     mask = Image.new("L", still.size, 0)
     mp = mask.load()
     ip = id_im.load()
@@ -474,8 +924,7 @@ def preserve_locked_print(project, unit, state, still_path, render):
     x0, y0, x1, y1 = still.size[0], still.size[1], 0, 0
     for y in range(still.size[1]):
         for x in range(still.size[0]):
-            r, g, b = ip[x, y]
-            if r < 40 and g > 200 and b < 40:
+            if metaprompts.color_matches(ip[x, y], target, tol=tol):
                 mp[x, y] = 255
                 hits += 1
                 if x < x0: x0 = x
@@ -483,7 +932,7 @@ def preserve_locked_print(project, unit, state, still_path, render):
                 if y < y0: y0 = y
                 if y > y1: y1 = y
     if hits < 64:
-        raise ValueError(f"{unit.id} still_preserve.{state}.id has <64 green pixels at {still.size}")
+        raise ValueError(f"{unit.id} still_preserve.{state}.id has <64 {color} pixels at {still.size}")
     dx, dy = _find_preserve_shift(src, still, (x0, y0, x1 + 1, y1 + 1))
     if dx or dy:
         src_s = Image.new("RGB", still.size, (0, 0, 0))
@@ -574,24 +1023,26 @@ def _authored(project, comfy, unit, state, render, matte):
     for who in unit.cast:
         c = project.config["cast"][who]
         refs = c.get("references", [])
-        if face_visible:
-            if isinstance(refs, dict):          # per costume or cast_ref: the face and that costume on one board
-                ref_key = unit.data.get("cast_ref") or costume
-                refs = refs.get(ref_key) or refs.get(costume) or refs.get("default", [])
-            for i, ref in enumerate([refs] if isinstance(refs, str) else refs):
-                if face_anchor is None:
-                    face_anchor = project.root / ref
-                images.append(comfy.stage(project.root / ref, f"fk_{who}_{costume}_{i}.png"))
-        else:
-            # Back-to-camera / face_visible: false — NEVER inject a front portrait or front-face/front-chest canon.
-            ref_list = []
-            if isinstance(refs, dict):
-                explicit = unit.data.get("cast_ref")
-                chosen = refs.get(explicit) if explicit else refs.get("back")
-                if chosen:
-                    ref_list = [chosen] if isinstance(chosen, str) else list(chosen)
-            for i, ref in enumerate(ref_list):
-                images.append(comfy.stage(project.root / ref, f"fk_{who}_back_{i}.png"))
+        skip_cast_ref = (unit.data.get("cast_ref") is False)
+        if not skip_cast_ref:
+            if face_visible:
+                if isinstance(refs, dict):          # per costume or cast_ref: the face and that costume on one board
+                    ref_key = unit.data.get("cast_ref") or costume
+                    refs = refs.get(ref_key) or refs.get(costume) or refs.get("default", [])
+                for i, ref in enumerate([refs] if isinstance(refs, str) else refs):
+                    if face_anchor is None:
+                        face_anchor = project.root / ref
+                    images.append(comfy.stage(project.root / ref, f"fk_{who}_{costume}_{i}.png"))
+            else:
+                # Back-to-camera / face_visible: false — NEVER inject a front portrait or front-face/front-chest canon.
+                ref_list = []
+                if isinstance(refs, dict):
+                    explicit = unit.data.get("cast_ref")
+                    chosen = refs.get(explicit) if explicit else refs.get("back")
+                    if chosen:
+                        ref_list = [chosen] if isinstance(chosen, str) else list(chosen)
+                for i, ref in enumerate(ref_list):
+                    images.append(comfy.stage(project.root / ref, f"fk_{who}_back_{i}.png"))
         if c.get("lora"):
             strength = unit.data.get("still_lora_strength", c.get("lora_strength", 1.0))
             if isinstance(strength, dict):
@@ -599,10 +1050,20 @@ def _authored(project, comfy, unit, state, render, matte):
             loras.append((c["lora"], float(strength)))
         triggers += [c.get("trigger", ""), (c.get("tokens") or {}).get(costume, "")]
         if face_visible:
-            canon += [c.get("canon", ""), (c.get("costumes") or {}).get(costume, "")]
+            if skip_cast_ref:
+                canon += [
+                    "The person in Picture 1 is a 3D stand-in: keep their exact pose, position and the cut of "
+                    "their clothes; replace the 3D stand-in's skin, hair and clothes with real photographic "
+                    "human skin, hair and woven fabric.",
+                    (c.get("costumes") or {}).get(costume, ""),
+                ]
+            else:
+                canon += [c.get("canon", ""), (c.get("costumes") or {}).get(costume, "")]
         else:
+            stills_cfg = metaprompts.load_stills_config(project)
+            back_default = str(stills_cfg.get("default_back_canon") or _DEFAULT_BACK_CANON).strip()
             canon += [
-                c.get("canon_back") or _DEFAULT_BACK_CANON,
+                back_default if skip_cast_ref else (c.get("canon_back") or back_default),
                 (c.get("costumes_back") or {}).get(costume, ""),
             ]
         if c.get("silhouette") and identity.size(unit) == "wide":
@@ -622,6 +1083,21 @@ def _authored(project, comfy, unit, state, render, matte):
     # the LoRA's captions all start with its trigger, so the prompt does too
     picture1 = ("Picture 1 is the approved wider frame of this moment; this shot is a closer view of it, drawn at full "
                 "resolution." if edit_of else "Picture 1 is a 3D previsualisation render.")
-    prompt = " ".join(x.strip() for x in (*triggers, picture1, *canon, text,
-                                          _still_style(project, unit)) if x and x.strip())
+    style = _still_style(project, unit)
+    tpl = metaprompts.resolve_still_template(project, unit, state)
+    if tpl:
+        prompt = metaprompts.render_template(tpl, {
+            "triggers": " ".join(x.strip() for x in triggers if x and x.strip()),
+            "picture1": picture1,
+            "canon": " ".join(x.strip() for x in canon if x and x.strip()),
+            "still": text.strip(),
+            "framing": " ".join(str(unit.data.get("framing") or "").split()),
+            "picture": " ".join(str(unit.data.get("picture") or "").split()),
+            "style": style.strip(),
+            "shot": unit.shot,
+            "unit": unit.id,
+            "state": state,
+        })
+    else:
+        prompt = " ".join(x.strip() for x in (*triggers, picture1, *canon, text, style) if x and x.strip())
     return images, loras, face_anchor, prompt

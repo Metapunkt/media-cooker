@@ -83,7 +83,7 @@ Always run from `production/` (or pass `--project /path/to/production`):
 ```bash
 # 1. Inspect overall checklist and next action
 ../pipeline/bin/cooker status
-# status shows autopilot, reviewer (default off), and any open edit sessions
+# status shows autopilot, reviewer (default on) + vision model, and any open edit sessions
 
 # 2. Inspect a shot card or its generated media
 ../pipeline/bin/cooker shot get 1.02
@@ -96,11 +96,14 @@ Always run from `production/` (or pass `--project /path/to/production`):
 ../pipeline/bin/cooker where 1.02_s1.mp4
 ../pipeline/bin/cooker release 1.02
 
-# 2c. Optional independent checker (never approves)
-../pipeline/bin/cooker reviewer on
-../pipeline/bin/cooker review 1.02
-../pipeline/bin/cooker review 2.01 --present   # ADR-025: may_present / action hold|present; COOKER HOLD ⇒ re-queue, no paste-patch
-../pipeline/bin/cooker reviewer off
+# 2c. Independent fail-closed checker (default on; never approves)
+../pipeline/bin/cooker reviewer                                        # show status + active vision routing
+../pipeline/bin/cooker reviewer --provider auto --agent-vision on      # steering vision agent -> API -> local Ollama
+../pipeline/bin/cooker reviewer --provider ollama --model qwen3.8:27b  # or openai / anthropic / gemini
+../pipeline/bin/cooker check 2.01                                      # pre-flight audit before GPU run
+../pipeline/bin/cooker review 2.01 --present [--quarantine]            # fail-closed present gate
+../pipeline/bin/cooker review 2.01 --verdict @verdict.json             # submit steering-agent vision verdict
+../pipeline/bin/cooker reviewer off                                    # director-only opt-out
 
 # 2d. Pack a cast voice kit for later projects
 ../pipeline/bin/cooker voice pack ada
@@ -182,3 +185,15 @@ cooker approve D1 dataset:atanda/b01 --verdict rejected --note "<why>" --file ..
 cooker dataset check atanda                  # caption advice, coverage counts and gaps
 cooker dataset export atanda --out ~/train/atanda   # images, captions, control pairs, manifest
 ```
+
+---
+
+## 7. Project Metaprompts, Recipes & Governance Docs
+
+Media Cooker itself is 100% project-agnostic (`docs/SYSTEM_MAP.md`, `docs/architectural-decisions/0001`–`0005`). Project-specific customization lives strictly inside your project folder:
+- `<project>/metaprompts/stills.yaml` — opt-in still recipes, custom reference crops, and prompt templates.
+- `<project>/metaprompts/review.yaml` — custom review thresholds, preserve matte hex color (`preserve_color`), domain taste themes, and `vision_rubric_notes`.
+- `<project>/recipes/<name>.json` — versioned ComfyUI workflow overrides or custom `graph_template` JSONs.
+
+See `skills/cooker-project-authoring/SKILL.md` for authoring examples and `skills/record-decision/SKILL.md` when updating Media Cooker's ADRs and PRDs.
+

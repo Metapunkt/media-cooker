@@ -1,6 +1,6 @@
 """Shots and their units. A shot is shots/<id>/shot.yaml; a coverage shot lists sub-shots (units) inside it.
 
-Every file a unit produces lives in its shot's folder and starts with the unit id (3.07a_first_s3.png), so an
+Every file a unit produces lives in its shot's folder and starts with the unit id (e.g. `<unit>_start_s3.png`), so an
 approval can be matched to the units it covers.
 """
 from dataclasses import dataclass, field

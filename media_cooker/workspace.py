@@ -297,8 +297,21 @@ def stage_files(project, shot_id: str, stage: str | None = None) -> list[dict]:
 def resume(project, shot_id: str, *, by: str = "director", release_claim: bool = True,
            dirty_board: bool = False) -> dict:
     """Re-sync pipeline state after manual edits, optionally marking board dirty and releasing claim."""
-    from . import api, gates
+    from . import api, gates, guards
+    from .runtime import is_director
     units = [u for u in shots.load(project) if u.shot == shot_id or u.id == shot_id]
+    if is_director(by):
+        for u in units:
+            sdir = u.folder / "stills"
+            if sdir.is_dir():
+                stills_files = [p for p in sdir.glob(f"{u.id}_*_s*.png") if p.is_file()]
+                if stills_files:
+                    guards.record_provenance(project, stills_files, source="manual_handoff", kind="stills", unit_id=u.id, by=by)
+            tdir = u.folder / "takes"
+            if tdir.is_dir():
+                take_files = [p for p in tdir.glob(f"{u.id}_*.mp4") if p.is_file()]
+                if take_files:
+                    guards.record_provenance(project, take_files, source="manual_handoff", kind="takes", unit_id=u.id, by=by)
     if dirty_board:
         dirty = project.root / ".media-cooker" / "tmp" / f"block_dirty_{shot_id}"
         dirty.parent.mkdir(parents=True, exist_ok=True)

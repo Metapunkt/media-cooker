@@ -17,8 +17,8 @@ from .project import find
 from .runtime import ClaimError, Runtime, actor_default, is_director
 
 __all__ = ["project", "status", "shot_get", "shot_set", "media", "where", "approve", "log", "conform", "claim",
-           "release", "autopilot", "reviewer", "review", "voice_pack", "submit", "jobs_list", "job", "cancel",
-           "stop", "events", "song", "ClaimError", "ConflictError"]
+           "release", "autopilot", "reviewer", "reviewer_config", "review", "preflight", "voice_pack", "submit",
+           "jobs_list", "job", "cancel", "stop", "events", "song", "ClaimError", "ConflictError"]
 
 
 class ConflictError(Exception):
@@ -66,10 +66,16 @@ def status(p, shot=None):
     records = decisions.read(p)
     rt = Runtime(p)
     hook = (p.config.get("blender") or {}).get("hook")
+    from . import vision
     from .harness import route
     kind = p.config.get("kind", "film")
+    try:
+        vcfg = vision.resolve_config(p)
+    except Exception:
+        vcfg = None
     out = {"project": p.name, "root": str(p.root), "hook": str(p.root / hook) if hook else None,
            "fps": p.config.get("fps", 24), "autopilot": rt.autopilot(), "reviewer": rt.reviewer(),
+           "reviewer_config": ({"provider": vcfg["provider"], "model": vcfg["model"]} if vcfg else None),
            "claims": rt.claims(), "edit_sessions": rt.edit_sessions(),
            "jobs": jobs.all_jobs(rt, active_only=True), "gates": [], "units": [], "next": None,
            "harness": route(kind)}
@@ -271,13 +277,19 @@ def shot_set(p, unit, key, value, by=None, expect=None):
             if node is None:
                 raise LookupError(f"no unit {u.id} in {p.rel(path)}")
         *parents, last = key.split(".")
+        from . import metaprompts as _mp
         if last == "still_keep":
             raise ValueError("still_keep is part of the stills route and is not set from the chat")
-        if (last in {"still_denoise", "still_refs"} or key.startswith("still.")) and not u.cast \
-                and u.data.get("face_visible", True) is False and not u.data.get("still_keep"):
-            raise ValueError(
-                "Cooker builds this still from the blocking frame and lookdev/outfit_hero_faceless.png. "
-                "Edit framing or picture, then submit stills.")
+        _recipe_hit = _mp.resolve_still_recipe(p, u, "start")
+        if _recipe_hit is not None:
+            _rname, _rspec = _recipe_hit
+            _locked = set(_rspec.get("locked_fields") or ())
+            if last in _locked or any(key.startswith(f"{lf}.") for lf in _locked):
+                _msg = str(
+                    _rspec.get("locked_fields_message")
+                    or f"This shot uses project still recipe {_rname!r}, which locks {sorted(_locked)}."
+                )
+                raise ValueError(_msg)
         for k in parents:
             if node.get(k) is None:
                 node[k] = {}
@@ -344,6 +356,11 @@ def job_outcome(p, job):
     if job.get("status") == "done" and isinstance(res, dict):
         rev = res.get("review") if isinstance(res.get("review"), dict) else None
         if rev and rev.get("may_present") is False:
+            if rev.get("action") == "inspect_required":
+                return (
+                    "AWAITING steering-agent vision review (may_present=false): inspect candidate images at full "
+                    "resolution (`cooker review <shot> --verdict <json|file>` or MCP `review_inspect` -> `review_verdict`)."
+                )
             hint = rev.get("fix_hint") or "inspect the review report"
             return (f"HELD by present gate (may_present=false): do not show to the director. "
                     f"Apply fix_hint and re-run: {hint}")
@@ -353,6 +370,8 @@ def job_outcome(p, job):
             cands = ", ".join(f"{k}: {v}" for k, v in res["candidates"].items())
             return f"sheet: {res['sheet']} (candidates {cands}). Open {res['sheet']} with view to inspect passing seeds."
         if "takes" in res and "sheet" in res:
+            if not res.get("sheet"):
+                return "no presentable takes sheet was produced."
             tks = ", ".join(res["takes"])
             return f"sheet: {res['sheet']} (takes: {tks}). Open {res['sheet']} with view or call review to watch them."
         if "frames" in res and "sheet" in res:
@@ -510,15 +529,19 @@ def media(p, shot):
         for u in units:
             held += [p.rel(f) for f in sorted(hold.glob(f"{u.id}_*.png"), key=lambda f: f.stat().st_mtime)]
     quarantined = []
-    qdir = folder / "stills" / "_failed_gate"
-    if qdir.is_dir():
-        for u in units:
-            quarantined += [p.rel(f) for f in sorted(qdir.glob(f"{u.id}_*.png"), key=lambda f: f.stat().st_mtime)]
-    c5_open = any(gates.state(p, "C5", u, records=records).status != "approved" for u in units)
+    for sub, pat in (("stills", "*.png"), ("takes", "*.mp4")):
+        qdir = folder / sub / "_failed_gate"
+        if qdir.is_dir():
+            for u in units:
+                quarantined += [p.rel(f) for f in sorted(qdir.glob(f"{u.id}_{pat}"), key=lambda f: f.stat().st_mtime)]
+    c5_open = any(
+        {s.checkpoint: s.status for s in gates.unit_states(p, u, records=records)}.get("C5") != "approved"
+        for u in units
+    )
     look, aside, cut = _guide(out["stills"], out["takes"], held, out["sheets"], c5_open)
     for path in quarantined:
         aside.append({"path": path, "note": "quarantined in _failed_gate (failed present gate)"})
-    rev_hold = _review_hold(p, out["shot"], stage="C5") if c5_open else None
+    rev_hold = _review_hold(p, out["shot"], stage="C5" if c5_open else "C7")
     if rev_hold:
         look = None
         out["review_hold"] = {
@@ -588,6 +611,19 @@ def approve(p, checkpoint, scope, note, files=(), verdict="approved", by=None):
     gates.check_scope(checkpoint, scope)
     if checkpoint in gates.FILE_CHECKPOINTS and verdict == "approved" and not files:
         raise gates.GateError(f"{checkpoint} approves files: pass each approved file")
+    if checkpoint == "C4" and verdict == "approved" and not files and scope.startswith("shot:"):
+        try:
+            units = units_for(p, scope.split(":", 1)[1])
+            auto = [
+                p.rel(f)
+                for u in units
+                for f in sorted((u.folder / "blocking").glob(f"{u.id}_*_preview.png"))
+                if f.is_file()
+            ]
+            if auto:
+                files = auto
+        except LookupError:
+            pass
     who = by if is_director(by) or verdict == "note" else f"director (via {by})"
     extra = None
     if checkpoint in ("C3", "D1") and verdict != "note":
@@ -656,18 +692,70 @@ def autopilot(p, on=None, by=None):
 
 
 def reviewer(p, on=None, by=None):
-    """Show or set the independent objective reviewer (default off). Does not approve takes."""
+    """Show or set the independent objective reviewer (default on). Director-only to toggle. Never approves takes."""
     rt = Runtime(p)
     return rt.reviewer() if on is None else rt.set_reviewer(on, by or actor_default())
 
 
-def review(p, shot, present=False, vision=None):
+def reviewer_config(p, *, provider=None, model=None, url=None, api_key_env=None, think=None, timeout=None,
+                    agent_vision=None, agent_model=None, api=None, local=None,
+                    reset=False, by=None):
+    """Show or configure the vision reviewer routing (auto | agent | ollama | openai | anthropic | gemini).
+    Both the director and AI agents (while autopilot is on) may set provider/model and fallback tiers."""
+    from . import vision
+    rt = Runtime(p)
+    updates = {
+        k: v for k, v in (
+            ("provider", provider),
+            ("model", model),
+            ("url", url),
+            ("api_key_env", api_key_env),
+            ("think", think),
+            ("timeout", timeout),
+            ("agent_vision", agent_vision),
+            ("agent_model", agent_model),
+            ("api", api),
+            ("local", local),
+        ) if v is not None
+    }
+    if updates or reset:
+        if "provider" in updates:
+            prov = str(updates["provider"]).strip().lower()
+            if prov not in vision.PROVIDERS:
+                raise ValueError(f"unknown reviewer provider {prov!r}; choose from {', '.join(vision.PROVIDERS)}")
+            updates["provider"] = prov
+        if isinstance(updates.get("api"), dict) and updates["api"].get("provider"):
+            ap = str(updates["api"]["provider"]).strip().lower()
+            if ap not in vision.API_PROVIDERS:
+                raise ValueError(f"unknown reviewer api provider {ap!r}; choose from {', '.join(vision.API_PROVIDERS)}")
+            updates["api"] = {**updates["api"], "provider": ap}
+        rt.set_reviewer_config(updates, by or actor_default(), reset=bool(reset))
+    routing = vision.describe_routing(p, caller=by)
+    return {"reviewer": rt.reviewer(), "active": routing["active"], "routing": routing, "override": rt.reviewer_config()}
+
+
+def review(p, shot, present=False, vision=None, *, provider=None, model=None, quarantine=False,
+           caller=None, agent_vision=None):
     """Run objective checks for a shot. Never writes approved/rejected.
 
-    present=True: pre-present gate (heuristics + optional vision); see may_present / fix_hint.
+    present=True: fail-closed pre-present gate (provenance + heuristics + vision); see may_present / fix_hint.
     """
     from . import review as review_mod
-    return review_mod.run(p, shot, present=bool(present), vision=vision)
+    return review_mod.run(p, shot, present=bool(present), vision=vision,
+                          provider=provider, model=model, quarantine=bool(quarantine),
+                          caller=caller, agent_vision=agent_vision)
+
+
+def review_verdict(p, shot, payload, *, by=None, model=None, finalize=True):
+    """Submit a steering vision-capable agent's structured verdict(s) for pending candidates."""
+    from . import review as review_mod
+    return review_mod.submit_verdict(p, shot, payload, by=by or actor_default(), model=model, finalize=finalize)
+
+
+def preflight(p, shot):
+    """Pre-flight audit of a shot's exact staged pictures, assembled prompt, structural risks, and open director flags."""
+    from . import preflight as preflight_mod
+    return preflight_mod.check(p, shot)
 
 
 def voice_pack(p, cast_name, out=None):

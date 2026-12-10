@@ -80,6 +80,15 @@ def state(project, checkpoint, unit=None, cast=None, records=None):
     return State(checkpoint, "pending")
 
 
+def _c4_changed_files(project, unit, rec):
+    """Blocking files owned by unit recorded at C4 that changed since approval."""
+    if not rec or rec.get("verdict") != "approved" or not rec.get("files"):
+        return []
+    from pathlib import Path
+    own = {f: h for f, h in rec["files"].items() if unit.owns(f) and "blocking" in Path(f).parts}
+    return decisions.changed_files(project, {"files": own}) if own else []
+
+
 def _c6_changed_files(project, unit, rec):
     """Files inside unit.rel_folder recorded at C6 that changed since approval."""
     if not rec or rec.get("verdict") != "approved" or not rec.get("files"):
@@ -121,6 +130,10 @@ def unit_states(project, unit, records=None):
     c7_approved = raw[3].status == "approved"
     out, prev = [], None
     for s in raw:
+        if s.checkpoint == "C4" and s.status == "approved" and not c7_approved:
+            changed = _c4_changed_files(project, unit, s.record)
+            if changed:
+                s = State("C4", "changed", s.record, "changed since approval: " + ", ".join(changed))
         if s.checkpoint == "C6" and s.status == "approved" and not c7_approved:
             changed = _c6_changed_files(project, unit, s.record)
             if changed:
