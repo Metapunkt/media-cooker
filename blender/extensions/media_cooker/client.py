@@ -4,7 +4,9 @@ Results come back through a queue drained by a timer on the main thread, so the 
 also watches .media-cooker/events.jsonl and refreshes when anything happens, whoever did it.
 """
 import json
+import os
 import queue
+import shutil
 import subprocess
 import threading
 import time
@@ -36,7 +38,13 @@ def prefs():
 
 def cooker_bin():
     p = prefs().cooker_bin.strip()
-    return bpy.path.abspath(p) if p else str(Path(__file__).resolve().parents[3] / "bin" / "cooker")
+    if p:
+        return bpy.path.abspath(p)
+    kit = Path(__file__).resolve().parents[3]
+    if os.name == "nt":  # bin/cooker is a POSIX shell script; use the kit's console script instead
+        exe = kit / ".venv" / "Scripts" / "cooker.exe"
+        return str(exe) if exe.is_file() else (shutil.which("cooker") or str(exe))
+    return str(kit / "bin" / "cooker")
 
 
 def project_root():
@@ -62,7 +70,7 @@ def run(args, on_done=None, label=None, on_fail=None):
 
     def work():
         try:
-            out = subprocess.run(cmd, capture_output=True, text=True, cwd=root)
+            out = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=root)
             lines = out.stdout.strip().splitlines()
             doc = json.loads(lines[-1]) if lines else {"ok": False, "error": out.stderr.strip()[-400:] or "no output"}
         except Exception as e:  # the kit missing or broken must not take Blender down
@@ -120,7 +128,7 @@ def _service_urls():
     if root is None:
         return comfy, ollama
     try:
-        text = (root / "project.yaml").read_text().splitlines()
+        text = (root / "project.yaml").read_text(encoding="utf-8").splitlines()
     except OSError:
         return comfy, ollama
     section = None
@@ -241,7 +249,7 @@ def follow_chat():
     wm = bpy.context.window_manager
     live_path = root / ".media-cooker" / "chat" / "live.json"
     try:
-        info = json.loads(live_path.read_text()) if live_path.is_file() else {}
+        info = json.loads(live_path.read_text(encoding="utf-8")) if live_path.is_file() else {}
     except (OSError, json.JSONDecodeError):
         info = {}
     selected = getattr(wm, "cooker_chat_session", "") or ""
@@ -268,7 +276,7 @@ def follow_chat():
     f = root / ".media-cooker" / "chat" / f"{sid}.jsonl"
     try:
         mtime = f.stat().st_mtime_ns
-        lines = f.read_text().splitlines()
+        lines = f.read_text(encoding="utf-8").splitlines()
     except OSError:
         return False
     busy = info.get("session") == sid

@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 
 from . import api, gates, jobs, stop
 from .project import ProjectError, find
@@ -256,7 +257,7 @@ def cmd_book(p, a):
     units = api.units_for(p, a.shot)
     Runtime(p).check(a.by, "write prompt books", units[0].shot)
     path = book.write(p, units)
-    return {"book": p.rel(path), "text": path.read_text()}
+    return {"book": p.rel(path), "text": path.read_text(encoding="utf-8")}
 
 
 def cmd_conform(p, a):
@@ -271,8 +272,8 @@ def do_block(p, a):
         print(path, flush=True)
     rows = []
     for u in units:
-        cells = [(m, f"{u.id} {m.rsplit('/', 1)[1][len(u.id) + 1:-4].replace('_', ' ')}") for m in made
-                 if m.rsplit("/", 1)[1].startswith(u.id + "_")]
+        cells = [(m, f"{u.id} {Path(m).name[len(u.id) + 1:-4].replace('_', ' ')}") for m in made
+                 if Path(m).name.startswith(u.id + "_")]
         rows.append((f"{u.id}  {u.data.get('framing', '')}  ({u.data.get('duration', '?')} s)", cells))
     sheet = units[0].folder / "board" / f"{units[0].shot}_board.png"
     sheets.grid(rows, sheet, title=f"{units[0].shot}  {units[0].parent.get('beat', '').strip()[:110]}", cell_w=480)
@@ -338,7 +339,7 @@ def cmd_generate(p, a):
     if in_worker():
         result = DIRECT[a.cmd](p, a)
         if os.environ.get("COOKER_RESULT"):
-            with open(os.environ["COOKER_RESULT"], "w") as f:
+            with open(os.environ["COOKER_RESULT"], "w", encoding="utf-8", newline="\n") as f:
                 json.dump(result, f, ensure_ascii=False)
         return result
     return _follow(p, a, api.submit(p, a.cmd, a.shot, job_args(a), a.by))
@@ -363,7 +364,7 @@ def _follow(p, a, job):
             from . import review as review_mod
             path = p.root / ".media-cooker" / "reviews" / f"{a.shot}.json"
             if path.is_file():
-                rev = json.loads(path.read_text())
+                rev = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             rev = None
     if isinstance(rev, dict) and rev.get("may_present") is False:
@@ -383,7 +384,7 @@ def cmd_song(p, a):
     if is_job and in_worker():
         result = songs.run(p, a.action, a.song, a.by, **opts)
         if os.environ.get("COOKER_RESULT"):
-            with open(os.environ["COOKER_RESULT"], "w") as f:
+            with open(os.environ["COOKER_RESULT"], "w", encoding="utf-8", newline="\n") as f:
                 json.dump(result, f, ensure_ascii=False)
         return result
     result = api.song(p, a.action, a.song, a.by, **opts)
@@ -697,6 +698,8 @@ def parser():
 
 
 def main(argv=None):
+    from .compat import utf8_stdio
+    utf8_stdio()
     a = parser().parse_args(argv)
     a.as_given = a.by is not None
     if a.by is None:

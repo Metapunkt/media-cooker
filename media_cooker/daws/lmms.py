@@ -5,6 +5,8 @@ import subprocess
 from pathlib import Path
 from xml.sax.saxutils import quoteattr
 
+from ..compat import find_lmms
+
 NAME = "lmms"
 SUFFIX = ".mmp"
 TICKS_PER_BAR = 192
@@ -15,7 +17,7 @@ def binary(project):
     if cfg:
         path = Path(cfg).expanduser()
         return str(path) if path.is_file() else None
-    found = shutil.which("lmms") or sorted(glob.glob(str(Path.home() / "Applications" / "lmms*.[Aa]pp[Ii]mage")))
+    found = shutil.which("lmms") or find_lmms() or sorted(glob.glob(str(Path.home() / "Applications" / "lmms*.[Aa]pp[Ii]mage")))
     return found if isinstance(found, str) else (found[-1] if found else None)
 
 
@@ -45,7 +47,7 @@ def build(project, session, path):
             "      </fxchannel>", "    </fxmixer>",
             '    <timeline lp1pos="192" lp0pos="0" lpstate="0"/>',
             "    <controllers/>", "  </song>", "</lmms-project>"]
-    Path(path).write_text("\n".join(xml) + "\n")
+    Path(path).write_text("\n".join(xml) + "\n", encoding="utf-8", newline="\n")
     return Path(path)
 
 

@@ -160,7 +160,7 @@ def stored_song(store, key):
         return song
     alias = store / f"{key}.alias"
     if alias.is_file():
-        other = store / f"{alias.read_text().strip()}.song"
+        other = store / f"{alias.read_text(encoding="utf-8").strip()}.song"
         return other if other.is_file() else None
     return None
 

@@ -77,7 +77,7 @@ class Song:
         return self.folder / (self.data.get("lyrics") or "lyrics.txt")
 
     def lyrics(self):
-        return self.lyrics_path.read_text().strip() if self.lyrics_path.is_file() else ""
+        return self.lyrics_path.read_text(encoding="utf-8").strip() if self.lyrics_path.is_file() else ""
 
     def rounds(self):
         d = self.folder / "rounds"
@@ -99,7 +99,7 @@ def load(p):
     d = songs_dir(p)
     if not d.is_dir():
         return []
-    return [Song(f.parent.name, f.parent, yaml.safe_load(f.read_text()) or {}) for f in sorted(d.glob("*/song.yaml"))]
+    return [Song(f.parent.name, f.parent, yaml.safe_load(f.read_text(encoding="utf-8")) or {}) for f in sorted(d.glob("*/song.yaml"))]
 
 
 def get(p, sid):
@@ -114,7 +114,7 @@ def get(p, sid):
 def takes(p, song, n):
     out = []
     for side in sorted(song.round_dir(n).glob("take_*.json")):
-        info = json.loads(side.read_text())
+        info = json.loads(side.read_text(encoding="utf-8"))
         if info.get("op") in MAKES:
             out.append(info | {"file": p.rel(side.with_suffix(".flac"))})
     return out
@@ -122,7 +122,7 @@ def takes(p, song, n):
 
 def sidecar(p, rel):
     side = (p.root / rel).with_suffix(".json")
-    return json.loads(side.read_text()) if side.is_file() else None
+    return json.loads(side.read_text(encoding="utf-8")) if side.is_file() else None
 
 
 def lineage(p, rel):
@@ -294,7 +294,7 @@ def song_status(p, song, records):
     m1 = brief(p, song, records)
     rounds = []
     for n in song.rounds():
-        info = yaml.safe_load((song.round_dir(n) / "round.yaml").read_text()) or {}
+        info = yaml.safe_load((song.round_dir(n) / "round.yaml").read_text(encoding="utf-8")) or {}
         vs = verdicts(p, song, n, records)
         rounds.append({"round": n, "change": info.get("change", ""), "go": go(p, song, n, records).status,
                        "file": p.rel(song.round_dir(n) / "round.yaml"), "scope": song.round_scope(n),
@@ -304,7 +304,7 @@ def song_status(p, song, records):
     m4 = final(p, song, records)
     manifest = song.folder / "final" / "manifest.json"
     archived = manifest.is_file() and m4.status == "approved" and \
-        json.loads(manifest.read_text()).get("final") in m4.record.get("files", {})
+        json.loads(manifest.read_text(encoding="utf-8")).get("final") in m4.record.get("files", {})
     brief_files = [p.rel(song.folder / "song.yaml")] + ([p.rel(song.lyrics_path)] if song.lyrics_path.is_file() else [])
     out = {"id": song.id, "title": song.data.get("title", song.id), "brief": m1.status, "brief_files": brief_files,
            "rounds": rounds,
@@ -385,7 +385,7 @@ def next_action(songs):
 
 def _write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8", newline="\n")
     return path
 
 
@@ -491,7 +491,7 @@ def tempo(p, song, by, score=None, bpm=None):
     n = current(song)
     if go(p, song, n, decisions.read(p)).status == "approved":
         raise GateError(f"round {n} already has its go; a tempo change is a new round")
-    abc = (p.root / rel).read_text()
+    abc = (p.root / rel).read_text(encoding="utf-8")
     old = scores.meter(abc)[2]
     out = song.round_dir(n) / "scores" / f"{Path(rel).stem}_q{bpm:g}.abc"
     _write(out, scores.set_tempo(abc, bpm))
@@ -513,7 +513,7 @@ def _store_song(p, take):
 def _made(p, song, n, name, dest, info):
     key, warn = _store_song(p, dest)
     info = {"take": name, "round": n, **info, "song_key": key, "made": now()}
-    dest.with_suffix(".json").write_text(json.dumps(info, indent=1, ensure_ascii=False) + "\n")
+    dest.with_suffix(".json").write_text(json.dumps(info, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     print(f"COOKER SONG take {p.rel(dest)}", flush=True)
     if warn:
         print(f"COOKER NOTE {warn}", flush=True)
@@ -539,7 +539,7 @@ def render(p, song, by, take=None, score=None, dry=False):
     index = int(m.group(1)) if m else 0
     dest = song.round_dir(n) / f"take_{take}.flac"
     _engine(p, song).render(song.data.get("style", ""), song.lyrics(), int(song.data.get("seed", 1)), index,
-                            (p.root / rel).read_text(), dest, f"cooker/{song.id}/r{n:02d}_take{take}")
+                            (p.root / rel).read_text(encoding="utf-8"), dest, f"cooker/{song.id}/r{n:02d}_take{take}")
     return _made(p, song, n, take, dest, {"op": "render", "score": rel, "index": index,
                                           "seed": int(song.data.get("seed", 1)), "by": by})
 
@@ -639,7 +639,7 @@ def lift(p, song, by, file=None, db=None, presence=None):
                         "-sample_fmt", "s32", str(dest)], check=True)
     dest.with_suffix(".json").write_text(json.dumps(
         {"op": "lift", "source": rel, "db": db, "presence_db": presence, "trim_db": round(trim, 2), "by": by,
-         "made": now(), "round": sidecar(p, rel)["round"]}, indent=1) + "\n")
+         "made": now(), "round": sidecar(p, rel)["round"]}, indent=1) + "\n", encoding="utf-8", newline="\n")
     return {"song": song.id, "made": [p.rel(dest)],
             "note": f"voice +{db:g} dB from the take's own stem, whole file {trim:+.1f} dB to a -1 dBFS peak. "
                     "The director approves M4 again if this is the one."}
@@ -709,7 +709,7 @@ def archive(p, song, by, dry=False):
         "stems": sorted(f.name for f in stems_dir.iterdir()),
         "archived": now(), "by": by,
     }
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False) + "\n")
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     print(f"COOKER SONG final {p.rel(out)}", flush=True)
     return {"song": song.id, "made": [p.rel(out / "manifest.json")], "stems": manifest["stems"]}
 
@@ -718,7 +718,7 @@ def _manifest(p, song):
     path = song.folder / "final" / "manifest.json"
     if not path.is_file():
         raise GateError(f"blocked:\n  {song.id} is not archived: submit `song archive {song.id}` first")
-    m = json.loads(path.read_text())
+    m = json.loads(path.read_text(encoding="utf-8"))
     if m.get("final") != final_file(p, song, decisions.read(p)):
         raise GateError(f"blocked:\n  final/ holds {m.get('final')}, not the current M4 pick: archive again")
     return m
@@ -742,10 +742,10 @@ def barmap(p, song, by, offset=None):
         raise ValueError("the final take has no saved score; the bar map needs one")
     audio = p.root / m["final"]
     offset = _first_sound(audio) if offset is None else offset
-    data = {"song": m["final"], **scores.barmap((song.folder / "final" / "project" / "score.abc").read_text(),
+    data = {"song": m["final"], **scores.barmap((song.folder / "final" / "project" / "score.abc").read_text(encoding="utf-8"),
                                                 _duration(audio), offset)}
     out = song.folder / "barmap.json"
-    out.write_text(json.dumps(data, indent=1) + "\n")
+    out.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8", newline="\n")
     return {"song": song.id, "made": [p.rel(out)], "note": f"bar 0 at {offset:.3f} s (first sound; pass --offset "
             f"to move it), {len(data['bars'])} bars, {len(data['sections'])} sections"}
 
@@ -768,16 +768,16 @@ def session(p, song, by, daw=None, render=False, dry=False):
                    "muted": False})
     tracks.append({"name": "take (reference)", "file": str((p.root / m["take"]).resolve()), "gain_db": 0.0,
                    "muted": True})
-    bm = json.loads((song.folder / "barmap.json").read_text()) if (song.folder / "barmap.json").is_file() else None
+    bm = json.loads((song.folder / "barmap.json").read_text(encoding="utf-8")) if (song.folder / "barmap.json").is_file() else None
     sc = (song.folder / "final" / "project" / "score.abc")
-    beats, unit, bpm = scores.meter(sc.read_text()) if sc.is_file() else (4, 4, 120.0)
+    beats, unit, bpm = scores.meter(sc.read_text(encoding="utf-8")) if sc.is_file() else (4, 4, 120.0)
     data = {"title": song.data.get("title", song.id), "bpm": bpm, "meter": f"{beats}/{unit}", "sample_rate": 48000,
             "duration_s": _duration(p.root / m["take"]), "tracks": tracks,
             "markers": [{"name": s["name"], "time_s": s["start_s"]} for s in (bm or {}).get("sections", [])],
             "from": m["final"], "note": "stems of one take; the lift's presence EQ is not reproduced here"}
     folder = song.folder / "session"
     folder.mkdir(exist_ok=True)
-    (folder / "session.json").write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n")
+    (folder / "session.json").write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     path = folder / f"{song.id}{mod.SUFFIX}"
     if path.exists():
         versions = folder / "versions"

@@ -3,14 +3,18 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-FONT = "/usr/share/fonts/TTF/DejaVuSans.ttf"
+from .compat import fonts
+
+FONTS = fonts()
 
 
 def _font(size):
-    try:
-        return ImageFont.truetype(FONT, size)
-    except OSError:
-        return ImageFont.load_default()
+    for font in FONTS:
+        try:
+            return ImageFont.truetype(font, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
 
 
 def grid(rows, out, title="", cell_w=640, max_cols=None):

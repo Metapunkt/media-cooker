@@ -12,7 +12,7 @@ class ProjectError(Exception):
 class Project:
     def __init__(self, root):
         self.root = Path(root).resolve()
-        self.config = yaml.safe_load((self.root / "project.yaml").read_text()) or {}
+        self.config = yaml.safe_load((self.root / "project.yaml").read_text(encoding="utf-8")) or {}
         self.name = self.config.get("name", self.root.name)
         self.log = self.root / "decisions.log"
         self.shots_dir = self.root / "shots"
@@ -23,20 +23,20 @@ class Project:
         if not p.is_absolute():
             cand = self.root / p
             p = cand if cand.exists() or not (Path.cwd() / p).exists() else Path.cwd() / p
-        return str(p.resolve().relative_to(self.root))
+        return p.resolve().relative_to(self.root).as_posix()
 
 
 def create(folder, kind="song", name=None):
     """A new project folder with a project.yaml. ComfyUI and Blender are filled in from COOKER_COMFY_ROOT and
     COOKER_BLENDER (or blender on PATH) when they are set; otherwise edit them in by hand."""
     import json
-    import shutil
     root = Path(folder).expanduser().resolve()
     if (root / "project.yaml").exists():
         raise ProjectError(f"{root} already has a project.yaml")
     root.mkdir(parents=True, exist_ok=True)
     comfy = os.environ.get("COOKER_COMFY_ROOT", "")
-    blender = os.environ.get("COOKER_BLENDER") or shutil.which("blender") or ""
+    from .compat import find_blender
+    blender = find_blender()
     (root / "project.yaml").write_text(f"""name: {json.dumps(name or root.name)}
 kind: {kind}                # song | music_video (a song, then picture cut to it) | film
 fps: 24                     # lock at project start; changing later desyncs a frame-laid cut unless you retime strips
@@ -59,7 +59,7 @@ music:
 
 # video:
 #   fx_python: /path/to/python   # cv2, numpy, scipy for `cooker fx` (ComfyUI's venv is found on its own)
-""")
+""", encoding="utf-8", newline="\n")
     (root / "songs").mkdir(exist_ok=True)
     if kind == "music_video":
         (root / "shots").mkdir(exist_ok=True)

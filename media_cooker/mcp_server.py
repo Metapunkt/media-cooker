@@ -96,7 +96,7 @@ def build(project_path=None):
         """One job, with the last lines of its log."""
         j = api.job(p, id)
         log = p.root / j["log"]
-        j["log_tail"] = log.read_text().splitlines()[-log_tail:] if log.is_file() else []
+        j["log_tail"] = log.read_text(encoding="utf-8").splitlines()[-log_tail:] if log.is_file() else []
         return j
 
     @tool
@@ -117,7 +117,7 @@ def build(project_path=None):
         units = api.units_for(p, shot)
         Runtime(p).check(actor, "write prompt books", units[0].shot)
         path = book_mod.write(p, units)
-        return {"book": p.rel(path), "text": path.read_text()}
+        return {"book": p.rel(path), "text": path.read_text(encoding="utf-8")}
 
     @tool
     def approve(checkpoint: str, scope: str, note: str, files: list[str] | None = None,

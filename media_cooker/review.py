@@ -1269,7 +1269,7 @@ def write_report(project, report: dict) -> Path:
     shot = report["shot"]
     dest = project.root / ".media-cooker" / "reviews" / f"{shot}.json"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    dest.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     return dest
 
 

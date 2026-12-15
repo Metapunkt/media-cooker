@@ -5,10 +5,11 @@ An agent can change a shot only while autopilot is on and the director has not c
 """
 import contextlib
 import datetime
-import fcntl
 import json
 import os
 import sys
+
+from . import compat
 
 
 class ClaimError(Exception):
@@ -46,24 +47,24 @@ class Runtime:
 
     @contextlib.contextmanager
     def lock(self):
-        with open(self.dir / "lock", "w") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
+        with open(self.dir / "lock", "w", encoding="utf-8", newline="\n") as f:
+            compat.lock(f)
             try:
                 yield
             finally:
-                fcntl.flock(f, fcntl.LOCK_UN)
+                compat.unlock(f)
 
     def read(self, name, default):
         try:
-            return json.loads((self.dir / name).read_text())
+            return json.loads((self.dir / name).read_text(encoding="utf-8"))
         except (FileNotFoundError, json.JSONDecodeError):
             return default
 
     def write(self, name, data):
         path = self.dir / name
         tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n")
-        os.replace(tmp, path)
+        tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+        compat.replace(tmp, path)
 
     # events
 
@@ -71,12 +72,12 @@ class Runtime:
         path = self.dir / "events.jsonl"
         with self.lock():
             if path.is_file():
-                with open(path) as f:
+                with open(path, encoding="utf-8") as f:
                     seq = sum(1 for _ in f) + 1
             else:
                 seq = 1
             event = {**data, "seq": seq, "time": now(), "kind": kind, "by": by}
-            with open(path, "a") as f:
+            with open(path, "a", encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(event, ensure_ascii=False) + "\n")
         return event
 
@@ -84,7 +85,7 @@ class Runtime:
         path = self.dir / "events.jsonl"
         if not path.is_file():
             return []
-        return [e for e in map(json.loads, path.read_text().splitlines()) if e["seq"] > since]
+        return [e for e in map(json.loads, path.read_text(encoding="utf-8").splitlines()) if e["seq"] > since]
 
     # autopilot
 

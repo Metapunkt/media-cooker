@@ -18,11 +18,12 @@ sys.path.insert(0, str(PIPELINE / "tests"))
 from PIL import Image  # noqa: E402
 
 from media_cooker import api, datasets, gates, songs  # noqa: E402
+from media_cooker.compat import venv_python  # noqa: E402
 from media_cooker.project import Project, create  # noqa: E402
 from test_songs import SCORE, tone  # noqa: E402
 
 COMFY = Path(os.environ.get("COOKER_COMFY_ROOT", ""))
-FX_PY = (COMFY / "comfyVenv" / "bin" / "python") if str(COMFY) else Path("")
+FX_PY = venv_python(COMFY / "comfyVenv") if str(COMFY) else Path("")
 CAST = """cast:
   ada:
     references: casting/ada.png
@@ -33,7 +34,7 @@ CAST = """cast:
 class Datasets(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="cooker_ds_"))
-        (self.tmp / "project.yaml").write_text("name: DS\n" + CAST)
+        (self.tmp / "project.yaml").write_text("name: DS\n" + CAST, encoding="utf-8", newline="\n")
         (self.tmp / "decisions.log").touch()
         (self.tmp / "casting").mkdir()
         Image.new("RGB", (32, 32), (120, 90, 60)).save(self.tmp / "casting" / "ada.png")
@@ -42,15 +43,15 @@ class Datasets(unittest.TestCase):
         api.approve(self.p, "C3", "cast:ada", "that is her")
         api.dataset(self.p, "new", "ada", cast="ada", trigger="ADA")
         cfg = datasets.root(self.p) / "ada" / "dataset.yaml"
-        cfg.write_text(cfg.read_text().replace("control: null", "control: casting/ada.png")
-                       .replace("always: []", "always: [[eyes dark, eyes red]]").replace("fixed: []", "fixed: [mask]"))
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace("control: null", "control: casting/ada.png")
+                       .replace("always: []", "always: [[eyes dark, eyes red]]").replace("fixed: []", "fixed: [mask]"), encoding="utf-8", newline="\n")
         self.b = api.dataset(self.p, "batch", "ada")["made"][0]
         d = self.p.root / self.b
         for n, cap in (("01_closeup_front", "ADA, close-up, front, grey studio, eyes dark."),
                        ("02_full_back", "full body, back, stage, the white mask, eyes dark."),
                        ("03_wide_profile", "ADA, wide, profile, street at night.")):
             Image.new("RGB", (48, 64), (40 * int(n[:2]), 80, 90)).save(d / f"{n}.png")
-            (d / f"{n}.txt").write_text(cap)
+            (d / f"{n}.txt").write_text(cap, encoding="utf-8", newline="\n")
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -81,7 +82,7 @@ class Datasets(unittest.TestCase):
         self.assertEqual(r["images"], 2)
         self.assertTrue((out / "images" / "01_closeup_front.txt").is_file())
         self.assertTrue((out / "control" / "01_closeup_front.png").is_file())
-        self.assertEqual(json.loads((out / "manifest.json").read_text())["images"][0]["screened"], "fine")
+        self.assertEqual(json.loads((out / "manifest.json").read_text(encoding="utf-8"))["images"][0]["screened"], "fine")
 
     def test_a_new_canon_holds_back_images_screened_under_the_old_one(self):
         api.approve(self.p, "D1", "dataset:ada/b01", "fine", [self.rel("01_closeup_front")])
@@ -105,26 +106,26 @@ class BeatFx(unittest.TestCase):
         create(self.tmp / "proj", "music_video", "FX")
         self.p = Project(self.tmp / "proj")
         cfg = self.p.root / "project.yaml"
-        cfg.write_text(cfg.read_text().replace("url: http://127.0.0.1:8188", "url: http://127.0.0.1:9")
-                       + f"video:\n  fx_python: {FX_PY}\n")
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace("url: http://127.0.0.1:8188", "url: http://127.0.0.1:9")
+                       + f"video:\n  fx_python: {FX_PY}\n", encoding="utf-8", newline="\n")
         self.p = Project(self.p.root)
         os.environ["COOKER_ACTOR"] = "director"
         api.song(self.p, "new", "demo", "director", title="Demo")
         s = songs.get(self.p, "demo")
-        (s.folder / "song.yaml").write_text('title: Demo\nstyle: "rock, 96 BPM"\nlyrics: lyrics.txt\nseed: 5\n')
-        s.lyrics_path.write_text("[Verse]\nline one\n")
+        (s.folder / "song.yaml").write_text('title: Demo\nstyle: "rock, 96 BPM"\nlyrics: lyrics.txt\nseed: 5\n', encoding="utf-8", newline="\n")
+        s.lyrics_path.write_text("[Verse]\nline one\n", encoding="utf-8", newline="\n")
         d = s.round_dir(1)
         (d / "scores").mkdir(parents=True, exist_ok=True)
-        (d / "scores" / "score_0.abc").write_text(SCORE)
+        (d / "scores" / "score_0.abc").write_text(SCORE, encoding="utf-8", newline="\n")
         tone(d / "take_A.flac", seconds=8.0)
         tone(d / "take_A_vocals.flac", seconds=8.0, freq=440)
         (d / "take_A.json").write_text(json.dumps({"take": "A", "round": 1, "op": "render",
-                                                   "score": self.p.rel(d / "scores" / "score_0.abc"), "index": 0}))
+                                                   "score": self.p.rel(d / "scores" / "score_0.abc"), "index": 0}), encoding="utf-8", newline="\n")
         self.take = self.p.rel(d / "take_A.flac")
         self.d, self.s = d, s
         shot = self.p.root / "shots" / "1.01"
         (shot / "takes").mkdir(parents=True)
-        (shot / "shot.yaml").write_text("id: '1.01'\ncast: []\nroute: i2v\nduration: 2\nsong_at: 2.5\n")
+        (shot / "shot.yaml").write_text("id: '1.01'\ncast: []\nroute: i2v\nduration: 2\nsong_at: 2.5\n", encoding="utf-8", newline="\n")
         self.video = shot / "takes" / "1.01_s1.mp4"
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
                         "color=c=0x202020:s=160x96:d=2:r=24,drawbox=x=60:y=30:w=40:h=30:color=white:t=fill",

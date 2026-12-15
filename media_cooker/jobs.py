@@ -4,16 +4,14 @@ A job is .media-cooker/jobs/<id>.json (queued, running, cancelling, done, failed
 The worker runs each job as `cooker <kind> <shot> <args>` with COOKER_IN_WORKER set, so the command does the work
 instead of queueing itself again; what the command returns is stored as the job's result.
 """
-import fcntl
 import json
 import os
-import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from . import stop
+from . import compat, stop
 from .runtime import ClaimError, Runtime, is_director, now
 
 KINDS = ("block", "stills", "takes", "song")
@@ -27,7 +25,7 @@ def _path(rt, job_id):
 
 def get(rt, job_id):
     try:
-        return json.loads(_path(rt, job_id).read_text())
+        return json.loads(_path(rt, job_id).read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise LookupError(f"no job {job_id}") from None
 
@@ -44,7 +42,7 @@ def _update(rt, job_id, **changes):
 
 
 def all_jobs(rt, active_only=False):
-    jobs = [json.loads(p.read_text()) for p in sorted(rt.jobs_dir.glob("*.json"))]
+    jobs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(rt.jobs_dir.glob("*.json"))]
     return [j for j in jobs if j["status"] in ACTIVE] if active_only else jobs
 
 
@@ -103,7 +101,7 @@ def wait(rt, job_id, follow=None, poll=0.5):
             ensure_worker(rt)
         log = rt.project.root / job["log"]
         if follow and log.is_file():
-            with open(log) as f:
+            with open(log, encoding="utf-8") as f:
                 f.seek(pos)
                 chunk = f.read()
                 pos = f.tell()
@@ -117,9 +115,9 @@ def wait(rt, job_id, follow=None, poll=0.5):
 # the worker
 
 def _worker_lock(rt):
-    f = open(rt.dir / "worker.lock", "w")
+    f = open(rt.dir / "worker.lock", "w", encoding="utf-8", newline="\n")
     try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        compat.lock(f, blocking=False)
         return f
     except BlockingIOError:
         f.close()
@@ -130,6 +128,7 @@ def worker_running(rt):
     f = _worker_lock(rt)
     if f is None:
         return True
+    compat.unlock(f)
     f.close()
     return False
 
@@ -137,12 +136,12 @@ def worker_running(rt):
 def ensure_worker(rt):
     if worker_running(rt):
         return False
-    env = os.environ | {"PYTHONPATH": str(Path(__file__).resolve().parent.parent)}
+    env = os.environ | {"PYTHONPATH": str(Path(__file__).resolve().parent.parent)} | compat.child_env()
     env.pop("COOKER_IN_WORKER", None)
-    with open(rt.dir / "worker.log", "a") as log:
+    with open(rt.dir / "worker.log", "a", encoding="utf-8", newline="\n") as log:
         subprocess.Popen([sys.executable, "-m", "media_cooker", "--project", str(rt.project.root), "worker"],
                          stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env,
-                         start_new_session=True, cwd=rt.project.root)
+                         cwd=rt.project.root, **compat.new_group())
     return True
 
 
@@ -216,22 +215,22 @@ def _run(rt, job):
         argv = ["song", job["args"][0], job["target"], *job["args"][1:]]
     result = rt.dir / "jobs" / f"{job['id']}.result.json"
     env = os.environ | {"COOKER_IN_WORKER": "1", "COOKER_ACTOR": job["by"], "COOKER_RESULT": str(result),
-                        "PYTHONPATH": str(Path(__file__).resolve().parent.parent), "PYTHONUNBUFFERED": "1"}
+                        "PYTHONPATH": str(Path(__file__).resolve().parent.parent), "PYTHONUNBUFFERED": "1"} | compat.child_env()
     rt.emit("job_started", "worker", job=job["id"])
-    with open(root / job["log"], "w") as log:
+    with open(root / job["log"], "w", encoding="utf-8", newline="\n") as log:
         proc = subprocess.Popen([sys.executable, "-m", "media_cooker", "--project", str(root), *argv],
                                 stdout=log, stderr=subprocess.STDOUT,
-                                stdin=subprocess.DEVNULL, env=env, cwd=root, start_new_session=True)
+                                stdin=subprocess.DEVNULL, env=env, cwd=root, **compat.new_group())
         _update(rt, job["id"], pid=proc.pid)
         cancelled = False
         while proc.poll() is None:
             if not cancelled and get(rt, job["id"])["status"] == "cancelling":
                 cancelled = True
-                os.killpg(proc.pid, signal.SIGTERM)
+                compat.terminate_group(proc)
                 stop.everything()
             time.sleep(0.5)
     status = "cancelled" if cancelled else ("done" if proc.returncode == 0 else "failed")
-    data = json.loads(result.read_text()) if result.is_file() else None
+    data = json.loads(result.read_text(encoding="utf-8")) if result.is_file() else None
     result.unlink(missing_ok=True)
     _update(rt, job["id"], status=status, exit=proc.returncode, finished=now(), result=data)
     rt.emit(f"job_{status}", "worker", job=job["id"], job_kind=job["kind"], target=job["target"], exit=proc.returncode)
@@ -249,7 +248,7 @@ def work(project):
     lock = _worker_lock(rt)
     if lock is None:
         return "another worker is running"
-    (rt.dir / "worker.pid").write_text(str(os.getpid()))
+    (rt.dir / "worker.pid").write_text(str(os.getpid()), encoding="utf-8", newline="\n")
     for j in all_jobs(rt, True):
         if j["status"] in ("running", "cancelling"):
             _update(rt, j["id"], status="failed", finished=now(), result={"error": "worker stopped mid-job"})

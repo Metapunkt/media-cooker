@@ -112,7 +112,7 @@ def abs_path(rel):
     comfy_root = ""
     try:
         section = None
-        for line in (base / "project.yaml").read_text().splitlines():
+        for line in (base / "project.yaml").read_text(encoding="utf-8").splitlines():
             if line.startswith("comfy:"):
                 section = "comfy"
                 continue
@@ -514,7 +514,7 @@ class COOKER_OT_job_log(bpy.types.Operator):
         if job is None:
             return {"CANCELLED"}
         p = Path(abs_path(job["log"]))
-        t = text_block(f"job {self.job[-24:]}", p.read_text() if p.is_file() else "(no log yet)")
+        t = text_block(f"job {self.job[-24:]}", p.read_text(encoding="utf-8") if p.is_file() else "(no log yet)")
         show_in("TEXT_EDITOR", lambda sp: setattr(sp, "text", t), context)
         return {"FINISHED"}
 

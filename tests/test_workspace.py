@@ -28,12 +28,12 @@ class WorkspaceControlTest(unittest.TestCase):
             "cast:\n"
             "  hero:\n"
             "    trigger: ohwx_hero\n"
-            "    lora: hero.safetensors\n"
+            "    lora: hero.safetensors\n", encoding="utf-8", newline="\n"
         )
         (self.root / "sets").mkdir()
         (self.root / "sets" / "studio.blend").write_bytes(b"BLENDER")
         (self.root / "scripts").mkdir()
-        (self.root / "scripts" / "cooker_hook.py").write_text("# hook\n")
+        (self.root / "scripts" / "cooker_hook.py").write_text("# hook\n", encoding="utf-8", newline="\n")
         (self.root / "edit.blend").write_bytes(b"BLENDER")
         shot_dir = self.root / "shots" / "1.01"
         (shot_dir / "blocking").mkdir(parents=True)
@@ -48,7 +48,7 @@ class WorkspaceControlTest(unittest.TestCase):
             "    prompt: 'hero standing in studio'\n"
             "take:\n"
             "  prompt: 'hero turns slowly toward camera'\n"
-            "  seeds: [1, 2]\n"
+            "  seeds: [1, 2]\n", encoding="utf-8", newline="\n"
         )
         self.project = Project(self.root)
 
@@ -78,9 +78,9 @@ class WorkspaceControlTest(unittest.TestCase):
         self.assertIsNone(workspace.load_custom_workflow(self.project, u, "still", seed=77, prefix="cooker/1.01_start"))
 
         # Edit exported JSON and enable override
-        graph = json.loads(wf_path.read_text())
+        graph = json.loads(wf_path.read_text(encoding="utf-8"))
         graph["999"] = {"class_type": "Note", "inputs": {"text": "director tweak"}}
-        wf_path.write_text(json.dumps(graph, indent=2) + "\n")
+        wf_path.write_text(json.dumps(graph, indent=2) + "\n", encoding="utf-8", newline="\n")
 
         res2 = api.workflow(self.project, "1.01", "still", enable=True)
         self.assertTrue(res2["custom"])

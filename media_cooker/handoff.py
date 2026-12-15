@@ -81,7 +81,7 @@ def where(p, target: str) -> dict:
     shot = matched[0].shot
     group = [u for u in units if u.shot == shot]
     try:
-        claims = json.loads((p.root / ".media-cooker" / "claims.json").read_text())
+        claims = json.loads((p.root / ".media-cooker" / "claims.json").read_text(encoding="utf-8"))
     except (FileNotFoundError, json.JSONDecodeError):
         claims = {}
     held = claims.get(shot)

@@ -76,5 +76,5 @@ def write(project, units):
               " keeps the film's own dialogue and room tone." if talking else
               "Audio from the video model is discarded; the cut keeps the film's own dialogue and room tone.", ""]
     path = units[0].folder / "prompt_book.md"
-    path.write_text("\n".join(lines))
+    path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
     return path

@@ -32,7 +32,7 @@ def render(project, units, passes=("grey", "preview", "matte", "plate")):
         m = manifest(project, group, list(passes))
         tmp_dir = project.root / ".media-cooker" / "tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile("w", suffix=".json", dir=tmp_dir, delete=False) as f:
+        with tempfile.NamedTemporaryFile("w", suffix=".json", dir=tmp_dir, delete=False, encoding="utf-8", newline="\n") as f:
             json.dump(m, f)
         cmd = [cfg["binary"], "-b", "--factory-startup", str(project.root / project.config["set"]), "-P", str(RUNNER),
                "--", "--manifest", f.name]

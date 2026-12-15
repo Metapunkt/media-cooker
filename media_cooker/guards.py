@@ -106,7 +106,7 @@ def _run_state_path(project):
 def record_run(project, units, kind, held=False):
     path = _run_state_path(project)
     try:
-        data = json.loads(path.read_text()) if path.is_file() else {}
+        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     except Exception:
         data = {}
     for u in units:
@@ -115,7 +115,7 @@ def record_run(project, units, kind, held=False):
             "held": bool(held),
             "time": time.time(),
         }
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 def rounds(project, units, kind, seeds=None):
@@ -126,7 +126,7 @@ def rounds(project, units, kind, seeds=None):
     records = decisions.read(project)
     state_path = _run_state_path(project)
     try:
-        run_state = json.loads(state_path.read_text()) if state_path.is_file() else {}
+        run_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
     except Exception:
         run_state = {}
     for u in units:

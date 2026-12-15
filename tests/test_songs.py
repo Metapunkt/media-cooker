@@ -51,15 +51,15 @@ class SongFlow(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="cooker_song_test_"))
         create(self.tmp / "proj", "song", "Test")
         cfg = self.tmp / "proj" / "project.yaml"
-        cfg.write_text(cfg.read_text().replace("url: http://127.0.0.1:8188", "url: http://127.0.0.1:9"))
+        cfg.write_text(cfg.read_text(encoding="utf-8").replace("url: http://127.0.0.1:8188", "url: http://127.0.0.1:9"), encoding="utf-8", newline="\n")
         self.p = Project(self.tmp / "proj")
         os.environ["COOKER_ACTOR"] = "director"
         api.song(self.p, "new", "demo", "director", title="Demo")
         self.song = songs.get(self.p, "demo")
         (self.song.folder / "song.yaml").write_text(
             'title: Demo\nstyle: "Alternative rock, distorted guitars, gritty male vocal, English, 96 BPM"\n'
-            "lyrics: lyrics.txt\nseed: 5\n")
-        self.song.lyrics_path.write_text("[Verse]\nline one of the verse goes here and on\n\n[Chorus]\nhook line\n")
+            "lyrics: lyrics.txt\nseed: 5\n", encoding="utf-8", newline="\n")
+        self.song.lyrics_path.write_text("[Verse]\nline one of the verse goes here and on\n\n[Chorus]\nhook line\n", encoding="utf-8", newline="\n")
         self.song = songs.get(self.p, "demo")
 
     def tearDown(self):
@@ -82,13 +82,13 @@ class SongFlow(unittest.TestCase):
         info = {"take": name, "round": n, "op": op}
         info |= {"source": source, "edits": []} if source else {"score": self.rel(d / "scores" / "score_0.abc"),
                                                                  "index": 0}
-        flac.with_suffix(".json").write_text(json.dumps(info))
+        flac.with_suffix(".json").write_text(json.dumps(info), encoding="utf-8", newline="\n")
         return self.rel(flac)
 
     def scores(self, n=1):
         d = self.song.round_dir(n) / "scores"
         d.mkdir(parents=True, exist_ok=True)
-        (d / "score_0.abc").write_text(SCORE)
+        (d / "score_0.abc").write_text(SCORE, encoding="utf-8", newline="\n")
         return self.rel(d / "score_0.abc")
 
     def next(self):
@@ -102,8 +102,8 @@ class SongFlow(unittest.TestCase):
 
     def test_check_warns_about_essays_keys_and_tags(self):
         (self.song.folder / "song.yaml").write_text(
-            'style: "A gritty Nigerian blues rock song in the key of E minor. It should feel warm."\n')
-        self.song.lyrics_path.write_text("[Rap Verse]\n(rapped)\nhello\n[Verse]\na\n[Verse]\nb\n")
+            'style: "A gritty Nigerian blues rock song in the key of E minor. It should feel warm."\n', encoding="utf-8", newline="\n")
+        self.song.lyrics_path.write_text("[Rap Verse]\n(rapped)\nhello\n[Verse]\na\n[Verse]\nb\n", encoding="utf-8", newline="\n")
         w = " ".join(songs.check(self.p, songs.get(self.p, "demo"))["warnings"])
         for part in ("sentences", "key", "no tempo", "[Rap Verse]", "merged", "delivery note"):
             self.assertIn(part, w)
@@ -127,7 +127,7 @@ class SongFlow(unittest.TestCase):
         sc = self.scores()
         self.brief()
         self.approve("M2", "song:demo/r01", self.rel(self.song.round_dir(1) / "round.yaml"), sc)
-        with open(self.song.folder / "song.yaml", "a") as f:
+        with open(self.song.folder / "song.yaml", "a", encoding="utf-8", newline="\n") as f:
             f.write("# a new style\n")
         with self.assertRaisesRegex(gates.GateError, "changed"):
             songs.run(self.p, "render", "demo", "director", dry=True, take="A", score=sc)
@@ -199,7 +199,7 @@ class SongFlow(unittest.TestCase):
         sc = self.scores()
         r = api.song(self.p, "tempo", "demo", "director", score=sc, bpm=110)
         self.assertIn("uncanny", r["note"])
-        self.assertIn("Q:1/4=110", (self.p.root / r["made"][0]).read_text())
+        self.assertIn("Q:1/4=110", (self.p.root / r["made"][0]).read_text(encoding="utf-8"))
         self.assertIn("+15%", r["note"])
 
     def test_polish_archive_barmap_and_sessions_after_the_pick(self):
@@ -224,13 +224,13 @@ class SongFlow(unittest.TestCase):
         self.assertIn("archive", self.next()["action"])
         m = songs.archive(self.p, self.song, "director")
         self.assertEqual(m["stems"], ["instrumental.flac", "vocals.flac"])
-        manifest = json.loads((self.song.folder / "final" / "manifest.json").read_text())
+        manifest = json.loads((self.song.folder / "final" / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["take"], a)
         self.assertEqual([x["file"] for x in manifest["lineage_newest_first"]], [lifted, a])
         self.assertIn(a, manifest["verdicts"])
         self.assertIn("barmap", self.next()["action"])
         bm = api.song(self.p, "barmap", "demo", "director", offset=0.0)
-        data = json.loads((self.p.root / bm["made"][0]).read_text())
+        data = json.loads((self.p.root / bm["made"][0]).read_text(encoding="utf-8"))
         self.assertEqual(data["bar_s"], 2.5)
         self.assertEqual([s["bars"] for s in data["sections"]], [[0, 2], [2, 6]])
         self.assertIn("session", self.next()["action"])
@@ -240,16 +240,16 @@ class SongFlow(unittest.TestCase):
         r = songs.session(self.p, self.song, "director", daw="lmms", render=True) if lm.binary(self.p) else None
         if r:
             self.assertAlmostEqual(songs._duration(self.p.root / r["made"][2]), 3.0, delta=0.05)
-            mmp = (self.p.root / r["made"][1]).read_text()
+            mmp = (self.p.root / r["made"][1]).read_text(encoding="utf-8")
             self.assertIn('bpm="96"', mmp)
             self.assertIn("vocals.flac", mmp)
             self.assertNotIn("take_B", mmp)
-            session = json.loads((self.song.folder / "session" / "session.json").read_text())
+            session = json.loads((self.song.folder / "session" / "session.json").read_text(encoding="utf-8"))
             self.assertEqual(next(t for t in session["tracks"] if t["name"] == "vocals")["gain_db"], 3)
         blender = shutil.which("blender") or os.environ.get("COOKER_BLENDER", "")
         if blender and Path(blender).is_file():
             cfg = self.p.root / "project.yaml"
-            cfg.write_text(cfg.read_text().replace('binary: ""', f'binary: "{blender}"', 1))
+            cfg.write_text(cfg.read_text(encoding="utf-8").replace('binary: ""', f'binary: "{blender}"', 1), encoding="utf-8", newline="\n")
             self.p = Project(self.p.root)
             r = songs.session(self.p, self.song, "director", daw="blender", render=True)
             self.assertTrue((self.p.root / r["made"][1]).is_file())
@@ -266,8 +266,8 @@ class Scores(unittest.TestCase):
 
     @unittest.skipUnless((C4C / "project" / "score.abc").is_file(), "Big Man's Trouble archive not on this machine")
     def test_big_mans_trouble_matches_the_hand_made_bar_map(self):
-        abc = (C4C / "project" / "score.abc").read_text()
-        hand = json.loads((BMT / "video" / "barmap.json").read_text())
+        abc = (C4C / "project" / "score.abc").read_text(encoding="utf-8")
+        hand = json.loads((BMT / "video" / "barmap.json").read_text(encoding="utf-8"))
         bm = score.barmap(abc, 176.0, hand["bar0_s"])
         self.assertAlmostEqual(bm["bar_s"], hand["bar_s"], places=3)
         self.assertEqual(bm["bars"][:len(hand["bars"])], hand["bars"])
@@ -279,7 +279,7 @@ class SongKey(unittest.TestCase):
     @unittest.skipUnless((C4C / "take.flac").is_file(), "Big Man's Trouble archive not on this machine")
     def test_key_matches_yue2s_own(self):
         from media_cooker.adapters.yue2 import song_key
-        want = json.loads((C4C / "manifest.json").read_text())["yue2_song_key"]
+        want = json.loads((C4C / "manifest.json").read_text(encoding="utf-8"))["yue2_song_key"]
         self.assertEqual(song_key(C4C / "take.flac"), want)
 
 
