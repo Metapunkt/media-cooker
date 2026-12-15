@@ -166,7 +166,7 @@ class Lessons(unittest.TestCase):
         wide = self.tmp / "shots" / "1.01" / "stills" / "1.01_start_s2.png"
         Image.new("RGB", (32, 32), (90, 90, 90)).save(wide)
         api.approve(self.p, "C5", "shot:1.01", "two", [self.p.rel(wide)])
-        self.assertEqual(still.from_still(self.p, close, "start"), wide)
+        self.assertEqual(still.from_still(self.p, close, "start"), wide.resolve())
         self.assertIsNone(still.from_still(self.p, self.unit("1.01"), "start"))
 
     def test_inpaint_checks_boxes_and_pastes_only_changed_pixels(self):

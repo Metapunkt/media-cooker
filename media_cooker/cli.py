@@ -698,8 +698,6 @@ def parser():
 
 
 def main(argv=None):
-    from .compat import utf8_stdio
-    utf8_stdio()
     a = parser().parse_args(argv)
     a.as_given = a.by is not None
     if a.by is None:

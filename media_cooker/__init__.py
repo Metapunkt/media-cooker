@@ -2,7 +2,7 @@
 
 __version__ = "0.1.0"
 
-from .compat import add_tool_dirs as _add_tool_dirs
+from . import compat as _compat
 
-_add_tool_dirs()
-del _add_tool_dirs
+_compat.add_tool_dirs()
+_compat.utf8_stdio()
