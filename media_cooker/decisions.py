@@ -5,6 +5,17 @@ import json
 from pathlib import Path
 
 VERDICTS = ("approved", "rejected", "note")
+# Structural pipeline/style keys locked at C4 (director-owned via propose/apply).
+# Routine technical steering knobs (`still_lightning`, `still_steps`, `still_cfg`, `still_denoise`,
+# `still_lora_strength`, `still_cast_ref`) remain autonomously tunable via `shot_set` so agents do not
+# stop for director proposals during already-approved shot steering (ADR 0009).
+LOCKED_SHOT_KEYS = (
+    "still_workflow",
+    "still_size",
+    "still_subject_pass",
+    "still_style",
+    "still_style_insert",
+)
 
 
 def sha256(path):
@@ -40,6 +51,30 @@ def canon(project, who):
         path = Path(project.root) / r
         h.update((r + (sha256(path) if path.is_file() else "missing")).encode())
     return h.hexdigest()[:16]
+
+
+def baseline(project):
+    """Deterministic Ring-1 digest over project.yaml, metaprompts/*.yaml, and recipes/*.json (ADR 0006)."""
+    root = Path(project.root)
+    h = hashlib.sha256()
+    pyaml = root / "project.yaml"
+    if pyaml.is_file():
+        h.update(b"project.yaml:" + sha256(pyaml).encode())
+    mp_dir = root / "metaprompts"
+    if mp_dir.is_dir():
+        for f in sorted(p for p in mp_dir.iterdir() if p.is_file() and p.suffix.lower() in (".yaml", ".yml")):
+            h.update(f"metaprompts/{f.name}:{sha256(f)}".encode())
+    rec_dir = root / "recipes"
+    if rec_dir.is_dir():
+        for f in sorted(p for p in rec_dir.iterdir() if p.is_file() and p.suffix.lower() == ".json"):
+            h.update(f"recipes/{f.name}:{sha256(f)}".encode())
+    return h.hexdigest()[:16]
+
+
+def shot_locked(unit):
+    """Deterministic Ring-2 digest over director-locked sampler/pipeline keys on `unit.data`."""
+    payload = {k: unit.data.get(k) for k in LOCKED_SHOT_KEYS if k in unit.data}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
 def append(project, checkpoint, scope, verdict, note, files=(), by="director", extra=None):

@@ -1,6 +1,5 @@
 """talk: a lip-synced take from an approved start still and the shot's dialogue, with InfiniteTalk (Wan 2.1 I2V 14B
-480p, GGUF, lightx2v 6 steps) from ComfyUI-WanVideoWrapper. 848x480 (ADR-013). Proven on Seam Allowance 1.08, 2.05,
-2.07 and 3.05; the graph is production/ai/run_shot.py's talk_graph, unchanged.
+480p, GGUF, lightx2v 6 steps) from ComfyUI-WanVideoWrapper at 848x480.
 
 The model hears the line plus 0.5 s of silence (it rounds down to 4n+1 frames inside the audio), and the take is cut back
 to the line's length and muxed with the film's own audio, never the model's.

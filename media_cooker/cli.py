@@ -43,7 +43,8 @@ def show_songs(r):
 def show_status(r):
     rev = r.get("reviewer")
     rev_s = f"   reviewer {'on' if rev else 'off'}" if rev is not None else ""
-    print(f"{r['project']}  ({r['root']})   autopilot {'on' if r['autopilot'] else 'off'}{rev_s}")
+    ar_s = f"   auto-reroll {'on' if r.get('auto_reroll', True) else 'off'}"
+    print(f"{r['project']}  ({r['root']})   autopilot {'on' if r['autopilot'] else 'off'}{ar_s}{rev_s}")
     if r.get("edit_sessions"):
         print(f"  edit sessions open: {', '.join(r['edit_sessions'])}  (do not headless-save edit.blend)")
     if r.get("kind") == "song":
@@ -100,7 +101,16 @@ def show(cmd, r):
     elif cmd == "review":
         show_review(r)
     elif cmd == "reviewer":
-        print(f"reviewer {'on' if r['reviewer'] else 'off'}")
+        routing = r.get("routing") or {}
+        summary = routing.get("summary")
+        if summary:
+            vtxt = f"  vision={summary}"
+        else:
+            act = r.get("active")
+            vtxt = f"  vision={act['provider']}/{act['model']}" if isinstance(act, dict) else "  vision=none (gate will hold)"
+        print(f"reviewer {'on' if r['reviewer'] else 'off'}{vtxt}")
+    elif cmd == "check":
+        show_preflight(r)
     elif cmd == "voice":
         print(f"voice pack {r['cast']} -> {r['out']}  ({len(r['files'])} files)")
         for f in r["files"]:
@@ -214,13 +224,151 @@ def show_where(r):
 
 
 def cmd_reviewer(p, a):
-    on = None if a.state is None else a.state == "on"
-    return {"reviewer": api.reviewer(p, on, a.by)}
+    if a.state is not None:
+        api.reviewer(p, a.state == "on", a.by)
+    think = None if getattr(a, "think", None) is None else (a.think == "on")
+    av = None if getattr(a, "agent_vision", None) is None else (a.agent_vision == "on")
+    api_cfg = {
+        k: v for k, v in (
+            ("provider", getattr(a, "api_provider", None)),
+            ("model", getattr(a, "api_model", None)),
+            ("url", getattr(a, "api_url", None)),
+            ("api_key_env", getattr(a, "api_key_env_tier", None)),
+        ) if v is not None
+    } or None
+    local_cfg = {
+        k: v for k, v in (
+            ("model", getattr(a, "local_model", None)),
+            ("url", getattr(a, "local_url", None)),
+        ) if v is not None
+    } or None
+    return api.reviewer_config(
+        p,
+        provider=getattr(a, "provider", None),
+        model=getattr(a, "model", None),
+        url=getattr(a, "url", None),
+        api_key_env=getattr(a, "api_key_env", None),
+        think=think,
+        agent_vision=av,
+        agent_model=getattr(a, "agent_model", None),
+        api=api_cfg,
+        local=local_cfg,
+        reset=bool(getattr(a, "reset", False)),
+        by=a.by,
+    )
+
+
+def _load_verdict_arg(raw: str):
+    text = raw.strip()
+    if text.startswith("@"):
+        text = Path(text[1:]).read_text(encoding="utf-8")
+    elif not text.startswith(("{", "[")) and Path(text).is_file():
+        text = Path(text).read_text(encoding="utf-8")
+    return json.loads(text)
 
 
 def cmd_review(p, a):
+    if getattr(a, "hold", None):
+        defects = list(getattr(a, "defect", None) or [])
+        if not defects:
+            raise ValueError("--hold requires at least one --defect '<reason>' (>=10 chars)")
+        payload = [{"file": a.hold, "hold": True, "defects": defects}]
+        return api.review_verdict(p, a.shot, payload, by=a.by, model=getattr(a, "model", None))
+    if getattr(a, "verdict", None):
+        payload = _load_verdict_arg(a.verdict)
+        return api.review_verdict(p, a.shot, payload, by=a.by, model=getattr(a, "model", None))
     vision = None if getattr(a, "vision", "auto") == "auto" else (a.vision == "on")
-    return api.review(p, a.shot, present=bool(getattr(a, "present", False)), vision=vision)
+    av = True if getattr(a, "agent_vision", False) else None
+    return api.review(
+        p,
+        a.shot,
+        present=bool(getattr(a, "present", False)),
+        vision=vision,
+        provider=getattr(a, "provider", None),
+        model=getattr(a, "model", None),
+        quarantine=bool(getattr(a, "quarantine", False)),
+        caller=a.by,
+        agent_vision=av,
+    )
+
+
+def cmd_check(p, a):
+    return api.preflight(p, a.shot)
+
+
+def cmd_propose(p, a):
+    patch = None
+    raw_patch = getattr(a, "patch", None)
+    if raw_patch:
+        patch = json.loads(Path(raw_patch[1:]).read_text(encoding="utf-8")) if raw_patch.startswith("@") else json.loads(raw_patch)
+    return api.propose(
+        p, a.kind, a.summary,
+        target=getattr(a, "target", "") or "",
+        shot=getattr(a, "shot", None),
+        evidence=getattr(a, "evidence", None) or None,
+        patch=patch,
+        by=a.by,
+    )
+
+
+def cmd_proposals(p, a):
+    if getattr(a, "apply_id", None):
+        return api.proposal_apply(
+            p, a.apply_id,
+            note=getattr(a, "note", "") or "",
+            by=a.by,
+        )
+    if getattr(a, "resolve_id", None):
+        return api.proposal_resolve(
+            p, a.resolve_id, a.resolve_status,
+            note=getattr(a, "note", "") or "",
+            by=a.by,
+        )
+    return api.proposals(p, status=getattr(a, "status", None))
+
+
+def cmd_skills(p, a):
+    if getattr(a, "name", None):
+        res = api.skill_get(a.name)
+        if not a.json:
+            print(res["content"])
+            return None
+        return res
+    return api.skills_list()
+
+
+def show_preflight(r):
+    retro_flag = "  [RETROSPECTIVE REQUIRED]" if r.get("retrospective_required") else ""
+    print(f"preflight {r['shot']}  {'OK' if r['ok'] else 'ERRORS'}{retro_flag}")
+    for u in r.get("units") or []:
+        retro = u.get("retrospective") or {}
+        print(f"  unit {u['unit']}  cast={u['cast']}  face_visible={u['face_visible']}  hold_streak={retro.get('hold_streak', 0)}")
+        for sp in u.get("stills") or []:
+            pics = ", ".join(f"{pic['slot']}={pic['path']}{'' if pic['exists'] else ' (MISSING)'}" for pic in sp["pictures"])
+            print(f"    still.{sp['state']} [{sp['route']}]: {pics}")
+            smp = sp.get("sampler") or {}
+            if smp:
+                print(
+                    f"      sampler: workflow={smp.get('workflow')}  steps={smp.get('steps')}  cfg={smp.get('cfg')}  "
+                    f"denoise={smp.get('denoise')}  lightning={smp.get('lightning')}  prompt_words={sp.get('prompt_words')}"
+                )
+                if smp.get("negative_prompt"):
+                    print(f"      negative: {smp['negative_prompt'][:120]}")
+            exp = sp.get("exposure_check")
+            if exp:
+                print(
+                    f"      exposure: board={exp['board_rgb_mean']} vs ref={exp['still_ref_rgb_mean']} "
+                    f"(luma_delta={exp['luma_delta']:+.1f}, warmth_delta={exp['warmth_delta']:+.1f})"
+                )
+            if sp.get("subject_pass"):
+                sub = sp["subject_pass"]
+                print(f"      subject_pass: ref={sub['cast_ref']}  box={sub['spec'].get('box', 'matte')}  crop={sub['spec'].get('crop', 'auto')}")
+    for e in r.get("errors") or []:
+        print(f"  [ERROR] {e}")
+    for w in r.get("warnings") or []:
+        print(f"  [WARN]  {w}")
+    for n in r.get("open_director_notes") or []:
+        print(f"  [OPEN {n.get('checkpoint')} {n.get('verdict')}] {n['note']}")
 
 
 def show_review(r):
@@ -229,10 +377,19 @@ def show_review(r):
     print(f"  {r['note']}")
     if r.get("fix_hint"):
         print(f"  fix_hint: {r['fix_hint']}")
-    if r.get("may_present") is False:
+    if r.get("action") == "inspect_required":
+        print("  COOKER AGENT REVIEW REQUIRED: inspect candidate images below at full resolution, then run "
+              f"`cooker review {r['shot']} --verdict <json|@file>`")
+        for req in r.get("agent_review_requests") or []:
+            print(f"  inspect {req['file']}:")
+            for im in req.get("images") or []:
+                print(f"           [{im['role']}] {im['abs_path']}")
+    elif r.get("may_present") is False:
         print("  COOKER HOLD: do not present; apply fix_hint then cooker stills/takes (no paste-patch)")
     elif r.get("show"):
         print(f"  COOKER SHOW: {', '.join(r['show'])}")
+        if r.get("sheet"):
+            print(f"  sheet: {r['sheet']}")
     for f in r["findings"]:
         print(f"  [{f['status']}] {f['objective']}")
         for e in f.get("evidence") or []:
@@ -267,13 +424,18 @@ def cmd_conform(p, a):
 def do_block(p, a):
     from . import blocking, sheets
     units = api.units_for(p, a.shot)
-    made = blocking.render(p, units, a.passes.split(","))
+    req_passes = [x.strip() for x in a.passes.split(",") if x.strip()]
+    render_passes = list(req_passes)
+    if "preview" in render_passes and any(u.cast for u in units) and "matte" not in render_passes:
+        render_passes.append("matte")
+    made = blocking.render(p, units, render_passes, force=bool(getattr(a, "force", False)))
     for path in made:
         print(path, flush=True)
     rows = []
     for u in units:
         cells = [(m, f"{u.id} {Path(m).name[len(u.id) + 1:-4].replace('_', ' ')}") for m in made
-                 if Path(m).name.startswith(u.id + "_")]
+                 if Path(m).name.startswith(u.id + "_")
+                 and any(m.endswith(f"_{rp}.png") for rp in req_passes)]
         rows.append((f"{u.id}  {u.data.get('framing', '')}  ({u.data.get('duration', '?')} s)", cells))
     sheet = units[0].folder / "board" / f"{units[0].shot}_board.png"
     sheets.grid(rows, sheet, title=f"{units[0].shot}  {units[0].parent.get('beat', '').strip()[:110]}", cell_w=480)
@@ -312,14 +474,17 @@ def do_takes(p, a):
     units = api.units_for(p, a.shot)
     seeds = api.seed_list(a.seeds) if a.seeds else None
     made, sheet, report = takes.run(p, units, seeds)
-    print("sheet", sheet, flush=True)
-    out = {"takes": [p.rel(v) for v in made], "sheet": p.rel(sheet)} | _void()
+    sheet_rel = p.rel(sheet) if sheet and sheet.is_file() else None
+    if sheet_rel:
+        print("sheet", sheet, flush=True)
+    out = {"takes": [p.rel(v) for v in made], "sheet": sheet_rel} | _void()
     if report:
         out["review"] = {
             "may_present": report.get("may_present"),
             "action": report.get("action"),
             "fix_hint": report.get("fix_hint"),
             "show": report.get("show") or [],
+            "quarantined": report.get("quarantined") or [],
         }
     return out
 
@@ -329,7 +494,7 @@ DIRECT = {"block": do_block, "stills": do_stills, "takes": do_takes}
 
 def job_args(a):
     if a.cmd == "block":
-        return ["--passes", a.passes]
+        return ["--passes", a.passes] + (["--force"] if getattr(a, "force", False) else [])
     if a.cmd == "stills":
         return ["--seeds", a.seeds] + (["--sheet-only"] if a.sheet_only else [])
     return ["--seeds", a.seeds] if a.seeds else []
@@ -368,6 +533,13 @@ def _follow(p, a, job):
         except (OSError, json.JSONDecodeError):
             rev = None
     if isinstance(rev, dict) and rev.get("may_present") is False:
+        if rev.get("action") == "inspect_required":
+            e = RuntimeError(
+                f"COOKER AGENT REVIEW REQUIRED {a.shot}: may_present=false — inspect candidate(s) at full resolution "
+                f"and submit structured verdict via `cooker review {a.shot} --verdict <json|@file>`"
+            )
+            e.exit_code = 6
+            raise e
         e = RuntimeError(
             f"COOKER HOLD {a.shot}: may_present=false — do not present the sheet; "
             f"fix_hint={rev.get('fix_hint')!r}"
@@ -420,6 +592,11 @@ def cmd_autopilot(p, a):
     return {"autopilot": api.autopilot(p, on, a.by)}
 
 
+def cmd_auto_reroll(p, a):
+    on = None if a.state is None else a.state == "on"
+    return {"auto_reroll": api.auto_reroll(p, on, a.by)}
+
+
 def cmd_jobs(p, a):
     return api.jobs_list(p, active_only=not a.all)
 
@@ -454,7 +631,7 @@ def cmd_mcp(p, a):
     from . import mcp_server
     if a.as_given:
         os.environ["COOKER_ACTOR"] = a.by
-    mcp_server.run(str(p.root))
+    mcp_server.run(str(p.root) if p is not None else a.project)
 
 
 def cmd_files(p, a):
@@ -555,6 +732,9 @@ def parser():
     s = cmd("block", cmd_generate, "job: grey blocking and lit preview frames from each unit's camera, plus a board sheet")
     s.add_argument("shot")
     s.add_argument("--passes", default="grey,preview")
+    s.add_argument("--force", action="store_true", help="allow overwriting an already-approved C4 board (archived in _history/)")
+    s = cmd("check", cmd_check, "pre-flight audit of a shot's image stack, assembled prompt, traps, and open director flags")
+    s.add_argument("shot")
     s = cmd("stills", cmd_generate, "job: start-frame candidates from each unit's lit blocking frame, plus a numbered sheet")
     s.add_argument("shot")
     s.add_argument("--seeds", default="1,2,3,4")
@@ -577,14 +757,61 @@ def parser():
     s.add_argument("shot")
     s = cmd("autopilot", cmd_autopilot, "show, or turn on or off, whether agents may run jobs and edit shots")
     s.add_argument("state", nargs="?", choices=("on", "off"))
-    s = cmd("reviewer", cmd_reviewer, "show, or turn on or off, the independent objective reviewer (default off)")
+    s = cmd("auto-reroll", cmd_auto_reroll, "show, or turn on or off, autonomous agent re-rolls (max 2) on review holds")
     s.add_argument("state", nargs="?", choices=("on", "off"))
-    s = cmd("review", cmd_review, "check a shot against stated objectives / present gate; never approves")
+    s = cmd("reviewer", cmd_reviewer, "show, toggle (default on, director-only), or configure the reviewer's vision routing/model")
+    s.add_argument("state", nargs="?", choices=("on", "off"))
+    s.add_argument("--provider", choices=("auto", "agent", "ollama", "openai", "anthropic", "gemini"),
+                   help="vision routing/backend (auto = steering agent -> API -> local Ollama)")
+    s.add_argument("--model", help="vision model name for the selected provider")
+    s.add_argument("--url", help="custom API base URL (e.g. Ollama or OpenAI-compatible server)")
+    s.add_argument("--api-key-env", dest="api_key_env", help="env var holding the API key for remote providers")
+    s.add_argument("--think", choices=("on", "off"), help="Ollama reasoning mode for the reviewer")
+    s.add_argument("--agent-vision", dest="agent_vision", choices=("on", "off"),
+                   help="enable/disable steering vision-capable agent review in auto mode")
+    s.add_argument("--agent-model", dest="agent_model", help="label for the steering agent's vision model")
+    s.add_argument("--api-provider", dest="api_provider", choices=("openai", "anthropic", "gemini"),
+                   help="API fallback tier provider for auto mode")
+    s.add_argument("--api-model", dest="api_model", help="API fallback tier model for auto mode")
+    s.add_argument("--api-url", dest="api_url", help="API fallback tier base URL")
+    s.add_argument("--api-tier-key-env", dest="api_key_env_tier", help="API fallback tier key env var")
+    s.add_argument("--local-model", dest="local_model", help="local Ollama fallback model for auto mode")
+    s.add_argument("--local-url", dest="local_url", help="local Ollama fallback URL for auto mode")
+    s.add_argument("--reset", action="store_true", help="clear runtime reviewer override and fall back to project.yaml")
+    s = cmd("review", cmd_review, "check a shot against stated objectives / fail-closed present gate; never approves")
     s.add_argument("shot")
     s.add_argument("--present", action="store_true",
-                   help="pre-present gate: heuristics (+ optional vision); sets may_present")
+                   help="fail-closed pre-present gate: provenance + heuristics + vision; sets may_present")
     s.add_argument("--vision", choices=("auto", "on", "off"), default="auto",
-                   help="with --present: Ollama vision check (auto if ollama.model set)")
+                   help="with --present: auto/on require vision (fail closed); off skips vision explicitly")
+    s.add_argument("--provider", choices=("auto", "agent", "ollama", "openai", "anthropic", "gemini"),
+                   help="override vision provider for this check")
+    s.add_argument("--model", help="override vision model for this check")
+    s.add_argument("--agent-vision", dest="agent_vision", action="store_true",
+                   help="declare that the steering agent has vision for this check")
+    s.add_argument("--verdict", help="submit steering-agent vision verdict JSON (inline JSON string, file path, or @file)")
+    s.add_argument("--hold", help="compact fail-closed hold for one candidate (seed shorthand like s105 or path)")
+    s.add_argument("--defect", action="append", default=[], help="concrete defect reason for --hold (repeatable)")
+    s.add_argument("--quarantine", action="store_true", help="move failing candidates into _failed_gate/")
+
+    s = cmd("propose", cmd_propose, "record a baseline/harness improvement proposal without mutating locked config mid-shot")
+    s.add_argument("kind", choices=("primitive", "harness_primitive", "skill", "metaprompt", "recipe", "canon"))
+    s.add_argument("summary", help="what should change and why (>=10 chars)")
+    s.add_argument("--target", default="", help="target recipe/skill/module path or name")
+    s.add_argument("--shot", help="shot that surfaced the need")
+    s.add_argument("--evidence", action="append", default=[], help="evidence artifact or metric (repeatable)")
+    s.add_argument("--patch", help="optional structured JSON patch (inline JSON or @file) for one-click director apply")
+
+    s = cmd("proposals", cmd_proposals, "list, apply, or resolve baseline/harness proposals (.media-cooker/proposals.jsonl)")
+    s.add_argument("--status", choices=("open", "accepted", "deferred", "dismissed", "rejected"))
+    s.add_argument("--apply", dest="apply_id", help="proposal id to approve, apply structured patch, and re-stamp locks (director-only)")
+    s.add_argument("--resolve", dest="resolve_id", help="proposal id to resolve (director-only)")
+    s.add_argument("--to", dest="resolve_status", default="accepted",
+                   choices=("accepted", "deferred", "dismissed", "rejected"))
+    s.add_argument("--note", default="", help="director resolution note")
+
+    s = cmd("skills", cmd_skills, "list or print built-in Media Cooker procedural skills")
+    s.add_argument("name", nargs="?", help="skill name (e.g. film-pipeline, cooker-diagnose, cooker-retrospective)")
     s = cmd("voice", cmd_voice, "voice reference kits for a cast member")
     voice_sub = s.add_subparsers(dest="voice_cmd", required=True)
     vp = voice_sub.add_parser("pack", help="copy casting/<cast>/voice refs into a reusable kit")
@@ -604,9 +831,9 @@ def parser():
     cmd("worker", cmd_worker, "run the job queue (started automatically by the first job)")
     cmd("mcp", cmd_mcp, "serve the kit over MCP (stdio) for agents; actor COOKER_ACTOR or agent:mcp")
 
-    s = cmd("new", cmd_new, "make a project folder with a project.yaml (song or music_video)")
+    s = cmd("new", cmd_new, "make a project folder with a project.yaml (song, music_video, film, or video)")
     s.add_argument("folder")
-    s.add_argument("--kind", choices=("song", "music_video"), default="song")
+    s.add_argument("--kind", choices=("song", "music_video", "film", "video"), default="song")
     s.add_argument("--name")
 
     from .songs import ACTIONS
@@ -706,10 +933,16 @@ def main(argv=None):
     if not hasattr(a, "detach"):
         a.detach = False
     try:
+        from .runtime import is_agent_shell_env, is_direct_director
+        if a.as_given and is_direct_director(a.by) and is_agent_shell_env():
+            raise ClaimError(
+                "agent shell sessions cannot impersonate --as director; use Media Cooker MCP tools "
+                "(propose / shot_set / submit) and ask the human director to approve baseline or checkpoint gates"
+            )
         try:
-            p = None if a.cmd == "new" else find(a.project)
+            p = None if a.cmd in ("new", "skills") else find(a.project)
         except ProjectError:
-            if a.cmd != "stop":
+            if a.cmd not in ("stop", "mcp"):
                 raise
             p = None
         result = a.fn(p, a)

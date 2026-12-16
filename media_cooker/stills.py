@@ -43,17 +43,29 @@ def _needs_id_pass(project, unit, state):
 def _ensure_blocking(project, unit, state):
     from . import blocking
     preview = unit.folder / "blocking" / f"{unit.id}_{state}_preview.png"
+    matte = unit.folder / "blocking" / f"{unit.id}_{state}_matte.png"
     id_file = unit.folder / "blocking" / f"{unit.id}_{state}_id.png"
     want_id = _needs_id_pass(project, unit, state)
+    want_matte = bool(unit.cast)
     dirty = project.root / ".media-cooker" / "tmp" / f"block_dirty_{unit.shot}"
     stale_preview = not preview.is_file() or (dirty.is_file() and dirty.stat().st_mtime > preview.stat().st_mtime)
-    stale_id = want_id and (not id_file.is_file() or (dirty.is_file() and dirty.stat().st_mtime > id_file.stat().st_mtime))
+    stale_matte = want_matte and (
+        not matte.is_file()
+        or (preview.is_file() and matte.stat().st_mtime + 2.0 < preview.stat().st_mtime)
+        or (dirty.is_file() and dirty.stat().st_mtime > matte.stat().st_mtime)
+    )
+    stale_id = want_id and (
+        not id_file.is_file()
+        or (preview.is_file() and id_file.stat().st_mtime + 2.0 < preview.stat().st_mtime)
+        or (dirty.is_file() and dirty.stat().st_mtime > id_file.stat().st_mtime)
+    )
     if stale_preview:
-        passes = ["grey", "preview"] + (["matte"] if unit.cast else []) + (["id"] if want_id else [])
+        passes = ["grey", "preview"] + (["matte"] if want_matte else []) + (["id"] if want_id else [])
         blocking.render(project, [unit], passes=tuple(passes))
         dirty.unlink(missing_ok=True)
-    elif stale_id:
-        blocking.render(project, [unit], passes=("id",))
+    elif stale_matte or stale_id:
+        extra = (["matte"] if stale_matte else []) + (["id"] if stale_id else [])
+        blocking.render(project, [unit], passes=tuple(extra))
 
 
 def _quarantine_failed(project, out_dir, report):
@@ -118,7 +130,12 @@ def run(project, units, seeds, sheet_only=False):
     out_dir.mkdir(parents=True, exist_ok=True)
     made_now = []
     if not sheet_only:
-        from . import workspace
+        from . import preflight, workspace
+        pf = preflight.check(project, units[0].shot)
+        if pf.get("errors"):
+            raise gates.GateError("preflight failed:\n  " + "\n  ".join(pf["errors"]))
+        for w in pf.get("warnings") or []:
+            print(f"COOKER PREFLIGHT WARN {w}", flush=True)
         for u in units:
             for state in (u.data.get("still") or {}):
                 if not u.data.get("still_from"):
@@ -127,6 +144,7 @@ def run(project, units, seeds, sheet_only=False):
                 if custom_wf:
                     paths, prompt = [], ""
                     board = u.folder / "blocking" / f"{u.id}_{state}_preview.png"
+                    workspace.stage_custom_still_inputs(project, comfy, u, state)
                     for s in seeds:
                         loaded = workspace.load_custom_workflow(project, u, "still", seed=s, prefix=f"cooker/{u.id}_{state}")
                         if loaded is None:
@@ -141,16 +159,20 @@ def run(project, units, seeds, sheet_only=False):
                             paths.append(dst)
                 else:
                     paths, prompt = still.generate(project, comfy, u, state, seeds, out_dir)
-                made_now.extend(paths)
                 if u.data.get("still_reframe") == "board":
                     reframed = [out_dir / f"{u.id}_{state}_s{s}.png" for s in seeds
                                 if (out_dir / f"{u.id}_{state}_s{s}.png").is_file()]
                     if reframed:
                         reframe(project, u, state, reframed)
+                guards.record_provenance(project, paths, source="cooker", kind="stills", unit_id=u.id)
+                made_now.extend(paths)
                 if prompt:
                     (out_dir / f"{u.id}_{state}_prompt.txt").write_text(prompt + "\n", encoding="utf-8", newline="\n")
     if comfy:
         comfy.free(unload=True)
+
+    if not sheet_only and seeds and not made_now:
+        guards.record_run(project, units, "stills", held=True, voided=True)
 
     reviewer_on = Runtime(project).reviewer()
     if reviewer_on and not sheet_only:
@@ -161,9 +183,18 @@ def run(project, units, seeds, sheet_only=False):
             report["quarantined"] = quarantined
             review_mod.write_report(project, report)
             print(f"COOKER QUARANTINE {units[0].shot}: moved {len(quarantined)} failing still(s) to _failed_gate/", flush=True)
-        held = not bool(report.get("may_present"))
-        guards.record_run(project, units, "stills", held=held)
         sheet = out_dir / f"{units[0].shot}_stills.png"
+        if report.get("action") == "inspect_required":
+            # Keep awaiting_agent_review candidates in place for steering-agent inspection,
+            # but withhold any stale contact sheet until structured verdict clears them.
+            if sheet.is_file():
+                hold_dir = out_dir / "_hold"
+                hold_dir.mkdir(parents=True, exist_ok=True)
+                sheet.replace(hold_dir / f"pending_{sheet.name}")
+            (out_dir / f"{units[0].shot}_stills.json").write_text("{}\n", encoding="utf-8", newline="\n")
+            return None, {}, report
+        held = not bool(report.get("may_present"))
+        guards.record_run(project, units, "stills", held=held, voided=bool(seeds and not made_now))
         if held:
             held_moved = []
             hold_dir = out_dir / "_hold"

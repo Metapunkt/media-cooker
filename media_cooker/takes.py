@@ -3,7 +3,7 @@ with the face's likeness on the last frame where a face is visible (identity dri
 import subprocess
 import time
 
-from . import faces, gates, guards, identity, sheets
+from . import faces, gates, guards, identity, recipes, sheets
 from .adapters import i2v, preserve, talk
 from .comfy import Comfy
 
@@ -55,9 +55,10 @@ def run(project, units, only_seeds=None):
             for seed in only_seeds or t.get("seeds", [1, 2, 3]):
                 t0 = time.time()
                 try:
+                    talk_models = recipes.resolve_models(project, "talk", talk.MODELS)
                     video = talk.take(comfy, project.root / t["start"], audio, prompt, neg, seed, f"cooker/{u.id}",
                                       out_dir / f"{u.id}_{t.get('name', 's')}{seed}.mp4", fps,
-                                      audio_scale=t.get("audio_scale", 1.0),
+                                      audio_scale=t.get("audio_scale", 1.0), models=talk_models,
                                       mux_audio=project.root / t["mux_audio"] if t.get("mux_audio") else None)
                 except RuntimeError as e:      # one bad window costs one seed, not the run
                     print(f"COOKER FAILED {e}", flush=True)
@@ -105,12 +106,13 @@ def run(project, units, only_seeds=None):
                 g, out_node = custom_loaded
                 video = comfy.fetch(comfy.run(g), out_dir / f"{u.id}_{t.get('name', 's')}{seed}.mp4", node=out_node)
             else:
+                i2v_models = recipes.resolve_models(project, "i2v", i2v.MODELS)
                 if guides:
                     g = i2v.guided_graph(image, guides, prompt, neg, seed, f"cooker/{u.id}", frames, fps,
-                                         strength=t.get("strength", 0.7), loras=loras)
+                                         strength=t.get("strength", 0.7), models=i2v_models, loras=loras)
                 else:
                     g = i2v.graph(image, prompt, neg, seed, f"cooker/{u.id}", frames, fps,
-                                  strength=t.get("strength", 0.7), loras=loras)
+                                  strength=t.get("strength", 0.7), models=i2v_models, loras=loras)
                 video = comfy.fetch(comfy.run(g), out_dir / f"{u.id}_{t.get('name', 's')}{seed}.mp4", node="33")
             if t.get("audio"):
                 talk.mux(video, project.root / t["audio"], frames, fps, video)
@@ -121,19 +123,86 @@ def run(project, units, only_seeds=None):
     comfy.free(unload=True)
     if not made:
         raise RuntimeError("no take survived: " + "; ".join(failed + [guards.void_note()] if guards.voided else failed))
-    # the sheet shows every take of the unit so far, not just this run's, so re-running one seed doesn't hide the rest
+    for u in units:
+        u_made = [v for v in made if u.owns(str(project.rel(v)))]
+        if u_made:
+            guards.record_provenance(project, u_made, source="cooker", kind="takes", unit_id=u.id)
+    # Extract strip frames for newly made takes so the reviewer can inspect them before building the sheet
+    for u in units:
+        t = u.data["take"]
+        frames = (talk.frames_for(project.root / t["audio"], fps) if u.route == "talk"
+                  else t.get("frames") or i2v.frames_for(u.data["duration"], fps))
+        for video in made:
+            if u.owns(str(project.rel(video))):
+                strip(video, work, frames, fps)
+
+    from . import review as review_mod
+    from .runtime import Runtime
+    label = units[0].shot if len(units) > 1 else f"{units[0].id}_{units[0].data['take'].get('name', 's')}"
+    sheet = out_dir / f"{label}_takes.png"
+    reviewer_on = Runtime(project).reviewer()
+    report = review_mod.after_generation(project, units[0].shot, candidates=made) if reviewer_on else None
+    if reviewer_on and report is not None:
+        quarantined = review_mod.quarantine_failed(project, report)
+        if quarantined:
+            report["quarantined"] = quarantined
+            review_mod.write_report(project, report)
+            print(f"COOKER QUARANTINE {units[0].shot}: moved {len(quarantined)} failing take(s) to _failed_gate/", flush=True)
+        if report.get("action") == "inspect_required":
+            if sheet.is_file():
+                hold_dir = out_dir / "_hold"
+                hold_dir.mkdir(parents=True, exist_ok=True)
+                sheet.replace(hold_dir / f"pending_{sheet.name}")
+            return made, None, report
+        held = not bool(report.get("may_present"))
+        guards.record_run(project, units, "takes", held=held)
+        if held:
+            held_moved = []
+            hold_dir = out_dir / "_hold"
+            for cand_p in made:
+                if cand_p.is_file() and cand_p.parent.resolve() == out_dir.resolve():
+                    hold_dir.mkdir(parents=True, exist_ok=True)
+                    dst = hold_dir / cand_p.name
+                    cand_p.replace(dst)
+                    held_moved.append(project.rel(dst))
+            if held_moved:
+                report["held_files"] = held_moved
+                review_mod.write_report(project, report)
+                print(f"COOKER HOLD {units[0].shot}: moved {len(held_moved)} remaining take(s) to _hold/", flush=True)
+            if sheet.is_file():
+                hold_dir.mkdir(parents=True, exist_ok=True)
+                sheet.replace(hold_dir / f"held_{sheet.name}")
+            return made, None, report
+    else:
+        guards.record_run(project, units, "takes", held=False)
+
+    show_set = set(report.get("show") or []) if (report and report.get("show")) else None
+    sheet_out = rebuild_sheet(project, units, show_only=show_set)
+    return made, sheet_out, report
+
+
+def rebuild_sheet(project, units, *, show_only: set[str] | None = None):
+    """Build or update the takes contact sheet from surviving (or show_only) takes on disk."""
+    fps = int(project.config.get("fps", 24))
+    out_dir = units[0].folder / "takes"
+    work = out_dir / "_frames"
+    label = units[0].shot if len(units) > 1 else f"{units[0].id}_{units[0].data['take'].get('name', 's')}"
+    sheet = out_dir / f"{label}_takes.png"
+    rows = []
     for u in units:
         t = u.data["take"]
         frames = (talk.frames_for(project.root / t["audio"], fps) if u.route == "talk"
                   else t.get("frames") or i2v.frames_for(u.data["duration"], fps))
         prefix = f"{u.id}_{t.get('name', 's')}"
-        takes = [p for p in out_dir.glob(f"{prefix}*.mp4") if p.stem[len(prefix):].isdigit()]
-        for video in sorted(takes, key=lambda p: int(p.stem[len(prefix):])):
+        takes_list = [p for p in out_dir.glob(f"{prefix}*.mp4") if p.stem[len(prefix):].isdigit()]
+        if show_only is not None:
+            filtered = [p for p in takes_list if project.rel(p) in show_only]
+            if filtered:
+                takes_list = filtered
+        for video in sorted(takes_list, key=lambda p: int(p.stem[len(prefix):])):
             rows.append(row(project, u, video, work, frames, fps))
-    label = units[0].shot if len(units) > 1 else f"{units[0].id}_{units[0].data['take'].get('name', 's')}"
-    sheet = out_dir / f"{label}_takes.png"
-    sheets.grid(rows, sheet, title=f"{units[0].shot} takes: frames at 0, 25, 50, 75, 100% of each take", cell_w=320)
-    from . import review as review_mod
-    report = review_mod.after_generation(project, units[0].shot)
-    guards.record_run(project, units, "takes", held=bool(report and report.get("may_present") is False))
-    return made, sheet, report
+    if rows:
+        sheets.grid(rows, sheet, title=f"{units[0].shot} takes: frames at 0, 25, 50, 75, 100% of each take", cell_w=320)
+    elif sheet.is_file():
+        sheet.unlink()
+    return sheet if sheet.is_file() else None

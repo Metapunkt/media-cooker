@@ -42,7 +42,7 @@ After a scene change, say which object or material you changed.
 status.next is information. Queue a job only when the user's message asks for that work.
 shot_set expect is the hash from shot_get, the short hex string, not the card.
 Saying you will update the shot card or queue a job does nothing. Call shot_set or submit.
-A faceless mannequin still is already set up. Cooker sends the blocking frame as Picture 1 and the locked outfit as Picture 2, and does not start from the stand-in costume. Do not set still_denoise, still_refs, or still.start on that shot. Edit framing or picture if the shot description is wrong, then submit stills. Before a stills submit on any other shot, view the still you are judging."""
+Project-specific still recipes (if declared in `<project>/metaprompts/stills.yaml`) run automatically when opted in; do not override recipe-locked fields unless asked. Before presenting or re-running any shot, ALWAYS open every candidate at full resolution with view and inspect the whole frame (board match, open director notes, anatomy, hands, wrists, limbs, hips, faces, props, lighting/seams, artefacts) — never wave a still through just because the automated gate passed. After a held run, classify the root cause (visual input/board vs route/params vs wording) and test 1 seed before running a 4-seed sheet."""
 
 
 def _latest_user(rows):
@@ -76,7 +76,7 @@ def _record_go(p, rows, kind, shot, by):
     units = api.units_for(p, shot)
     if kind == "stills":
         from . import gates
-        if all(gates.state(p, "C4", u).status == "approved" for u in units):
+        if all(gates.unit_states(p, u)[0].status == "approved" for u in units):
             return False
         files = [str(units[0].rel_folder / "shot.yaml")]
         for u in units:
@@ -154,7 +154,7 @@ def _record_director_approval(p, text, rows, shot, by):
             api.conform(p, u.shot, by)
             return f"[cooker] Approved C7 for {u.shot} ({cand}) and conformed shots/{u.shot}/edit/{u.id}.mp4."
     if not wants_take and seed_n is not None:
-        if gates.state(p, "C4", u).status != "approved":
+        if gates.unit_states(p, u)[0].status != "approved":
             prev = u.folder / "blocking" / f"{u.id}_start_preview.png"
             c4_files = [str(u.rel_folder / "shot.yaml")] + ([p.rel(prev)] if prev.is_file() else [])
             api.approve(p, "C4", f"shot:{u.shot}", t, c4_files, "approved", by)
@@ -481,6 +481,17 @@ TOOLS = [
         "name": "present_check", "description": "Run Cooker's pre-present objective gate on a shot (may_present, fix_hint, failing candidates). Never approves.",
         "parameters": {"type": "object", "properties": {"shot": {"type": "string"}}, "required": ["shot"]}}},
     {"type": "function", "function": {
+        "name": "preflight", "description": "Audit a shot BEFORE generating: resolved sampler/workflow, negative_prompt, prompt word count, Picture 1..N stack, exposure check, retrospective status, and open director flags.",
+        "parameters": {"type": "object", "properties": {"shot": {"type": "string"}}, "required": ["shot"]}}},
+    {"type": "function", "function": {
+        "name": "propose", "description": "Record a baseline/harness improvement proposal (`recipe`, `metaprompt`, `skill`, `harness_primitive`, `canon`) without mutating locked config mid-shot. Always inform the director after proposing.",
+        "parameters": {"type": "object", "properties": {
+            "kind": {"type": "string", "enum": ["recipe", "metaprompt", "skill", "harness_primitive", "canon"]},
+            "summary": {"type": "string"},
+            "target": {"type": "string"},
+            "shot": {"type": "string"},
+            "evidence": {"type": "array", "items": {"type": "string"}}}, "required": ["kind", "summary"]}}},
+    {"type": "function", "function": {
         "name": "scene", "description": "List objects and materials in the open Blender scene. q narrows by name.",
         "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": []}}},
     {"type": "function", "function": {
@@ -639,13 +650,14 @@ def _call(p, name, args, by, scene, session=None):
     if name == "shot_get":
         return _clip(api.shot_get(p, args["shot"])), [], []
     if name == "shot_set":
+        tool_by = "director (via agent:studio-chat)" if str(by or "").startswith("director") and "(via " not in str(by) else by
         expect = args.get("expect")
         if expect and (not isinstance(expect, str) or len(expect) != 16):
             expect = None
         try:
-            res = api.shot_set(p, args["unit"], args["key"], args["value"], by, expect)
+            res = api.shot_set(p, args["unit"], args["key"], args["value"], tool_by, expect)
         except api.ConflictError:
-            res = api.shot_set(p, args["unit"], args["key"], args["value"], by, None)
+            res = api.shot_set(p, args["unit"], args["key"], args["value"], tool_by, None)
         return _clip(res), [], []
     if name == "media":
         return _clip(api.media(p, args["shot"])), [], []
@@ -669,6 +681,18 @@ def _call(p, name, args, by, scene, session=None):
         return f"The open Sequencer will get {args['unit']}'s takes.", [{"op": "review", "unit": args["unit"]}], []
     if name == "present_check":
         return _clip(api.review(p, args["shot"], present=True)), [], []
+    if name == "preflight":
+        return _clip(api.preflight(p, args["shot"])), [], []
+    if name == "propose":
+        tool_by = "director (via agent:studio-chat)" if str(by or "").startswith("director") and "(via " not in str(by) else by
+        res = api.propose(
+            p, args["kind"], args["summary"],
+            target=args.get("target") or "",
+            shot=args.get("shot") or None,
+            evidence=args.get("evidence") or None,
+            by=tool_by,
+        )
+        return _clip(res), [], []
     if name == "view":
         rel = args["path"]
         f = _watch(p, rel)

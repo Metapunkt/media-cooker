@@ -73,37 +73,54 @@ You can also drive the entire pipeline in plain English from the **Chat** panel 
   - Records your verbatim approval at `C5` (for stills) or `C7` (for takes) in `decisions.log`, runs `conform` (at `C7`) or sets `take.start` (at `C5`), and advances to the next unfinished shot.
 - **Scene edits from chat:**
   - You can ask the chat to list scene objects/materials (`scene`), move/rotate/scale an object (`move_object`), hide/show an object (`hide_object`), or adjust a material (`set_material`, `assign_material`).
+- **Shared gates with MCP / CLI:**
+  - Studio Chat's LLM shares the exact same `media_cooker.api` gates (`preflight`, `propose`, Ring-2 `shot_set` locks) and `.media-cooker/events.jsonl` log as IDE MCP agents.
+
+### Driving from an IDE via MCP (Standalone Workspace)
+Open **only your film repository** in Cursor / Claude Code (leave `media_cooker` outside the workspace) and connect via MCP (`cooker mcp`). Agents receive procedural skills via `skill_list` / `skill_get`, inspect full-res frames and 1:1 crops via `view` / `inspect_crop`, run `preflight`, quarantine bad seeds via compact `review_verdict`, and log baseline improvement proposals via `propose`.
 
 ---
 
-## 4. Command-Line Reference (`pipeline/bin/cooker`)
+## 4. Command-Line Reference (`bin/cooker`)
 
-Always run from `production/` (or pass `--project /path/to/production`):
+Run from `<project>/` (or `<repo>/` containing `production/project.yaml`), or pass `--project /path/to/project`:
 
 ```bash
-# 1. Inspect overall checklist and next action
-../pipeline/bin/cooker status
-# status shows autopilot, reviewer (default off), and any open edit sessions
+# 1. Inspect overall checklist, open proposals, and next action
+cooker status
+# status shows autopilot, auto_reroll (default on, max 2), reviewer (default on) + vision model, open_proposals, retrospective_required, and edit sessions
 
 # 2. Inspect a shot card or its generated media
-../pipeline/bin/cooker shot get 1.02
-../pipeline/bin/cooker media 1.02
+cooker shot get 1.02
+cooker media 1.02
 # media also lists lineage: takes/ → polish/ → edit/
 
 # 2b. Take the reins by hand (Blender / ComfyUI / files)
-../pipeline/bin/cooker claim 1.02 --note "fixing still in Krita"
-../pipeline/bin/cooker where 1.02
-../pipeline/bin/cooker where 1.02_s1.mp4
-../pipeline/bin/cooker release 1.02
+cooker claim 1.02 --note "fixing still in Krita"
+cooker where 1.02
+cooker where 1.02_s1.mp4
+cooker release 1.02
 
-# 2c. Optional independent checker (never approves)
-../pipeline/bin/cooker reviewer on
-../pipeline/bin/cooker review 1.02
-../pipeline/bin/cooker review 2.01 --present   # ADR-025: may_present / action hold|present; COOKER HOLD ⇒ re-queue, no paste-patch
-../pipeline/bin/cooker reviewer off
+# 2c. Independent fail-closed checker (default on; never approves)
+cooker reviewer                                                  # show status + active vision routing
+cooker reviewer --provider auto --agent-vision on                # steering vision agent -> API -> local Ollama
+cooker reviewer --provider ollama --model qwen3.8:27b            # or openai / anthropic / gemini
+cooker check 2.01                                                # pre-flight audit (sampler, prompt_words, exposure, traps)
+cooker review 2.01 --present [--quarantine]                      # fail-closed present gate
+cooker review 2.01 --hold s105 --defect "camera angle drifted"   # compact fail-closed hold without a JSON file
+cooker review 2.01 --verdict @verdict.json                       # submit full steering-agent pass/fail verdict
+cooker reviewer off                                              # director-only opt-out
+cooker auto-reroll [on|off]                                      # toggle autonomous re-rolls (max 2 before escalating)
 
-# 2d. Pack a cast voice kit for later projects
-../pipeline/bin/cooker voice pack ada
+# 2d. Proposal inbox & built-in skills (ADR 0006)
+cooker skills                                                    # list built-in procedural skills
+cooker skills cooker-retrospective                               # print a skill
+cooker propose recipe "Add two-stage cast-in-room recipe" --target metaprompts/stills.yaml --shot 2.01
+cooker proposals --status open
+cooker --as director proposals --resolve prop-1234abcd --to accepted --note "Approved for C1 update"
+
+# 2e. Pack a cast voice kit for later projects
+cooker voice pack ada
 
 # 3. Render C4 blocking, C5 stills, C6 prompt book, and C7 takes
 ../pipeline/bin/cooker block 1.02
@@ -132,6 +149,7 @@ channel 5 with a marker at each section, so the picture can be cut to it.
 
 ```bash
 cooker new ~/Music/my_song --kind song      # project.yaml, songs/, decisions.log
+cooker new ~/Films/my_film --kind film      # film/video project (`--kind video` is an alias)
 cd ~/Music/my_song
 cooker song doctor                           # read-only: ComfyUI, YuE2 nodes and checkpoint, DAWs
 cooker song new demo --title "Demo"          # then write songs/demo/song.yaml and lyrics.txt
@@ -182,3 +200,17 @@ cooker approve D1 dataset:atanda/b01 --verdict rejected --note "<why>" --file ..
 cooker dataset check atanda                  # caption advice, coverage counts and gaps
 cooker dataset export atanda --out ~/train/atanda   # images, captions, control pairs, manifest
 ```
+
+---
+
+## 7. Project Metaprompts, Deterministic Baseline & Governance Docs
+
+Media Cooker itself is 100% project-agnostic (`docs/SYSTEM_MAP.md`, `docs/architectural-decisions/0001`–`0011`). Project-specific customization lives strictly inside your project folder and is SHA-256 locked under **`C1`** (`decisions.baseline`):
+- `<project>/project.yaml` — cast, LoRAs, fps, working size, `comfy.timeout`, optional `models:` overrides (`.gguf` auto-selects `UnetLoaderGGUF` / `CLIPLoaderGGUF`), and look defaults.
+- `<project>/metaprompts/stills.yaml` — opt-in still recipes, custom reference crops, and prompt templates.
+- `<project>/metaprompts/review.yaml` — custom review thresholds, preserve matte hex color (`preserve_color`), domain taste themes, and `vision_rubric_notes`.
+- `<project>/recipes/<name>.json` — versioned ComfyUI workflow overrides or custom `graph_template` JSONs.
+- `<project>/.media-cooker/proposals.jsonl` — agent-submitted proposals (`cooker propose` / `cooker proposals`) reviewed by the director before any baseline update is executed.
+
+See `skills/cooker-project-authoring/SKILL.md` for authoring examples, `skills/cooker-retrospective/SKILL.md` for the anti-scripting & underperforming-skill protocol, and `skills/record-decision/SKILL.md` when updating Media Cooker's ADRs and PRDs.
+

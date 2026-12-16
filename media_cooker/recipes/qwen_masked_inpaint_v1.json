@@ -1,0 +1,26 @@
+{
+  "name": "qwen_masked_inpaint_v1",
+  "version": 1,
+  "kind": "still_inpaint",
+  "description": "Qwen-Image-Edit-2511 masked inpaint via SetLatentNoiseMask + DifferentialDiffusion.",
+  "max_images": 3,
+  "builder": "qwen_masked_inpaint_v1",
+  "defaults": {
+    "steps": 20,
+    "cfg": 3.0,
+    "denoise": 1.0,
+    "lightning": false,
+    "diff_strength": 1.0,
+    "sampler_name": "euler",
+    "scheduler": "simple",
+    "shift": 3.1,
+    "cfg_norm_strength": 1.0,
+    "reference_latents_method": "index_timestep_zero"
+  },
+  "models": {
+    "unet": "qwen_image_edit_2511_fp8mixed.safetensors",
+    "lightning": "Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors",
+    "clip": "qwen_2.5_vl_7b_fp8_scaled.safetensors",
+    "vae": "qwen_image_vae.safetensors"
+  }
+}

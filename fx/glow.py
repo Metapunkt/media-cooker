@@ -20,7 +20,7 @@ NECK, RSH, LSH, RHIP, LHIP = 1, 2, 5, 8, 11
 
 def keypoints(path):
     out = []
-    for fr in json.loads(open(path).read()):
+    for fr in json.loads(open(path, encoding="utf-8").read()):
         w, h = fr["canvas_width"], fr["canvas_height"]
         people = fr.get("people") or []
         if not people or not people[0].get("pose_keypoints_2d"):

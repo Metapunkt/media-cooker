@@ -57,7 +57,7 @@ class RealLocks(unittest.TestCase):
     def test_exclusive_non_blocking_and_release(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "lock"
-            with open(path, "w") as a, open(path, "w") as b:
+            with open(path, "w", encoding="utf-8", newline="\n") as a, open(path, "w", encoding="utf-8", newline="\n") as b:
                 compat.lock(a)
                 with self.assertRaises(BlockingIOError):
                     compat.lock(b, blocking=False)
@@ -103,7 +103,7 @@ class WindowsLocks(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_lock_is_one_byte_at_offset_zero(self):
-        with open(self.path, "w") as f:
+        with open(self.path, "w", encoding="utf-8", newline="\n") as f:
             f.write("xyz")
             compat.lock(f)
             self.assertEqual(f.tell(), 0)
@@ -112,7 +112,7 @@ class WindowsLocks(unittest.TestCase):
             self.assertEqual(self.fake.calls[-1], (f.fileno(), FakeMsvcrt.LK_UNLCK, 1))
 
     def test_non_blocking_raises_blocking_io_error(self):
-        with open(self.path, "w") as a, open(self.path, "w") as b:
+        with open(self.path, "w", encoding="utf-8", newline="\n") as a, open(self.path, "w", encoding="utf-8", newline="\n") as b:
             compat.lock(a)
             with self.assertRaises(BlockingIOError):
                 compat.lock(b, blocking=False)
@@ -121,7 +121,7 @@ class WindowsLocks(unittest.TestCase):
 
     def test_blocking_waits_until_free(self):
         self.fake.busy_tries = 3
-        with open(self.path, "w") as f, mock.patch.object(compat.time, "sleep") as sleep:
+        with open(self.path, "w", encoding="utf-8", newline="\n") as f, mock.patch.object(compat.time, "sleep") as sleep:
             compat.lock(f)
         self.assertEqual(sleep.call_count, 3)
         self.assertEqual(len(self.fake.held), 1)

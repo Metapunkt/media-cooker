@@ -278,10 +278,13 @@ class Hardening(unittest.TestCase):
         guards.record_run(self.p, [u], "stills", held=True)
         with self.assertRaisesRegex(gates.GateError, "inputs have not changed"):
             guards.rounds(self.p, [u], "stills", [5, 6])
-        # Editing shot.yaml changes the fingerprint -> allowed again
+        # Editing shot.yaml changes the fingerprint: multi-seed still requires 1-seed probe first
         card = u.folder / "shot.yaml"
         card.write_text(card.read_text(encoding="utf-8") + "# tweaked\n", encoding="utf-8", newline="\n")
-        guards.rounds(self.p, [self.unit("2.01")], "stills", [5, 6])
+        with self.assertRaisesRegex(gates.GateError, "1 seed"):
+            guards.rounds(self.p, [self.unit("2.01")], "stills", [5, 6])
+        # 1-seed probe is allowed!
+        guards.rounds(self.p, [self.unit("2.01")], "stills", [5])
 
     def test_c6_hash_drift_and_takes_verify_c5_hashes(self):
         self.approve_basics("2.01")
@@ -403,8 +406,41 @@ class Hardening(unittest.TestCase):
                 im.save(dst)
                 return dst
 
+        class FakeResp:
+            def __init__(self, body):
+                self._body = body
+            def read(self):
+                return self._body.encode()
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                pass
+
+        pass_v1 = json.dumps({
+            "orientation_ok": True, "orientation_note": "ok",
+            "character_likeness_ok": True, "character_likeness_note": "ok",
+            "costume_match_ok": True, "costume_match_note": "ok",
+            "costume_props_ok": True, "costume_props_note": "ok",
+            "preserve_seam_ok": True, "preserve_seam_note": "ok",
+            "photoreal_ok": True, "photoreal_note": "ok",
+            "director_notes_ok": True, "director_notes_note": "n/a",
+            "defects": [],
+        })
+        pass_v2 = json.dumps({
+            "anatomy_ok": True, "anatomy_note": "ok",
+            "face_subject_ok": True, "face_subject_note": "ok",
+            "objects_artifacts_ok": True, "objects_artifacts_note": "ok",
+            "general_defects": [], "fit_to_show": True,
+        })
+
+        def fake_vision_ok(req, timeout=150):
+            msg = json.loads(req.data)["messages"][0]["content"]
+            body = pass_v2 if "general_defects" in msg else pass_v1
+            return FakeResp(json.dumps({"message": {"content": body}}))
+
         with mock.patch.object(stills, "Comfy", return_value=MixedComfy()), \
-             mock.patch.object(review, "_vision_available", return_value=None):
+             mock.patch.object(review, "_vision_available", return_value=("http://127.0.0.1:11434", "gemma4:26b")), \
+             mock.patch.object(review.urllib.request, "urlopen", side_effect=fake_vision_ok):
             sheet, index, report = stills.run(self.p, [u], [1, 2])
 
         self.assertTrue(report["may_present"])
@@ -416,6 +452,8 @@ class Hardening(unittest.TestCase):
 
     def test_stills_run_reviewer_off_keeps_existing_behavior(self):
         self.approve_basics("2.01")
+        self.assertTrue(api.reviewer(self.p))
+        api.reviewer(self.p, False)
         self.assertFalse(api.reviewer(self.p))
         u = self.unit("2.01")
         board_bytes = (u.folder / "blocking" / "2.01_start_preview.png").read_bytes()
@@ -536,7 +574,13 @@ class Hardening(unittest.TestCase):
             ImageDraw.Draw(im).rectangle((8, 8, 28, 28), fill=(col[0] ^ 80, col[1] ^ 50, col[2] ^ 40))
             im.save(u_dir / "stills" / f"2.01_start_s{s}.png")
 
-        # s1 fails costume_props_ok, s2 passes all -> s1 fails, s2 shows!
+        # s1 fails costume_props_ok, s2 passes continuity + quality audit -> s1 fails, s2 shows!
+        qual_ok = json.dumps({
+            "anatomy_ok": True, "anatomy_note": "ok",
+            "face_subject_ok": True, "face_subject_note": "ok",
+            "objects_artifacts_ok": True, "objects_artifacts_note": "ok",
+            "general_defects": [], "fit_to_show": True,
+        })
         responses = [
             json.dumps({
                 "orientation_ok": True, "orientation_note": "back to camera",
@@ -545,13 +589,17 @@ class Hardening(unittest.TestCase):
                 "photoreal_ok": True, "photoreal_note": "photographic",
                 "defects": ["mannequin wearing shirt"],
             }),
+            qual_ok,
             json.dumps({
                 "orientation_ok": True, "orientation_note": "back to camera",
+                "character_likeness_ok": True, "character_likeness_note": "matches ref",
+                "costume_match_ok": True, "costume_match_note": "matches ref",
                 "costume_props_ok": True, "costume_props_note": "clean matte mannequin",
                 "preserve_seam_ok": True, "preserve_seam_note": "clean frame on shelf",
                 "photoreal_ok": True, "photoreal_note": "photographic",
                 "defects": [],
             }),
+            qual_ok,
         ]
         idx = {"i": 0}
 
@@ -596,6 +644,51 @@ class Hardening(unittest.TestCase):
         self.assertFalse(r2["may_present"])
         self.assertEqual(r2["action"], "hold")
         self.assertEqual(r2["show"], [])
+
+    def test_still_checks_fail_candidate_whose_mannequin_became_a_person(self):
+        u_dir = self.tmp / "shots" / "2.01"
+        for s, col in ((1, (200, 40, 40)), (2, (40, 180, 90))):
+            Image.new("RGB", (64, 64), col).save(u_dir / "stills" / f"2.01_start_s{s}.png")
+        (u_dir / "shot.yaml").write_text(
+            CARD_BACK + "still_checks:\n  - ask: Is the figure in the arch a bare plastic dress form?\n    expect: true\n", encoding="utf-8", newline="\n"
+        )
+        all_ok = json.dumps({"orientation_ok": True, "character_likeness_ok": True, "costume_match_ok": True,
+                             "costume_props_ok": True, "preserve_seam_ok": True,
+                             "photoreal_ok": True, "defects": []})
+        qual_ok = json.dumps({"anatomy_ok": True, "face_subject_ok": True, "objects_artifacts_ok": True,
+                              "general_defects": [], "fit_to_show": True})
+        seen = []
+
+        class FakeResp:
+            def __init__(self, body):
+                self._body = body
+            def read(self):
+                return self._body.encode()
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                pass
+
+        def fake_urlopen(req, timeout=150):
+            msg = json.loads(req.data)["messages"][0]
+            if "general_defects" in msg["content"]:
+                return FakeResp(json.dumps({"message": {"content": qual_ok}}))
+            if "Question:" not in msg["content"]:
+                return FakeResp(json.dumps({"message": {"content": all_ok}}))
+            seen.append(msg["content"])
+            first = len(seen) == 1
+            answer = {"note": "dark hair, white shirt, trousers" if first else "smooth plastic form", "answer": not first}
+            return FakeResp(json.dumps({"message": {"content": json.dumps(answer)}}))
+
+        with mock.patch.object(review, "_vision_available", return_value=("http://127.0.0.1:11434", "gemma4:26b")), \
+             mock.patch.object(review.urllib.request, "urlopen", side_effect=fake_urlopen):
+            r = api.review(self.p, "2.01", present=True, vision=True)
+
+        by_name = {Path(c["file"]).name: c for c in r["candidates"]}
+        self.assertEqual(by_name["2.01_start_s1.png"]["status"], "fail")
+        self.assertTrue(any("vision check" in i and "white shirt" in i for i in by_name["2.01_start_s1.png"]["issues"]))
+        self.assertEqual(by_name["2.01_start_s2.png"]["status"], "pass")
+        self.assertEqual(r["show"], ["shots/2.01/stills/2.01_start_s2.png"])
 
     def test_preserve_locked_print_registers_radial_zoom_shift(self):
         """preserve_locked_print registers small (-14, -8) Qwen zoom shifts so off-center frames never double-print."""

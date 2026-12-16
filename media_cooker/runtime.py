@@ -38,6 +38,20 @@ def actor_default():
     return "director" if sys.stdin.isatty() else "agent:cli"
 
 
+def is_agent_shell_env() -> bool:
+    """True when CLI runs inside an agent subprocess (COOKER_ACTOR=agent:* or non-TTY IDE agent environment)."""
+    if os.environ.get("COOKER_DIRECTOR_OVERRIDE"):
+        return False
+    actor_env = os.environ.get("COOKER_ACTOR", "").strip().lower()
+    if actor_env.startswith("director"):
+        return False
+    if actor_env.startswith("agent"):
+        return True
+    if any(os.environ.get(k) for k in ("CURSOR_AGENT", "CLAUDECODE", "CODEX_SANDBOX")):
+        return not sys.stdin.isatty()
+    return False
+
+
 class Runtime:
     def __init__(self, project):
         self.project = project
@@ -102,10 +116,25 @@ class Runtime:
         self.emit("autopilot", by, on=bool(on))
         return bool(on)
 
-    # reviewer (independent objective checks; default off — no behaviour change until turned on)
+    # auto-reroll (allow steering agent up to 2 autonomous re-rolls on review holds; director-only toggle)
+
+    def auto_reroll(self):
+        return bool(self.read("state.json", {}).get("auto_reroll", True))
+
+    def set_auto_reroll(self, on, by):
+        if not is_director(by):
+            raise ClaimError("only the director turns auto-reroll on or off")
+        with self.lock():
+            state = self.read("state.json", {})
+            state["auto_reroll"] = bool(on)
+            self.write("state.json", state)
+        self.emit("auto_reroll", by, on=bool(on))
+        return bool(on)
+
+    # reviewer (independent objective checks; default on — director may toggle off)
 
     def reviewer(self):
-        return bool(self.read("state.json", {}).get("reviewer", False))
+        return bool(self.read("state.json", {}).get("reviewer", True))
 
     def set_reviewer(self, on, by):
         if not is_director(by):
@@ -116,6 +145,44 @@ class Runtime:
             self.write("state.json", state)
         self.emit("reviewer", by, on=bool(on))
         return bool(on)
+
+    def reviewer_config(self):
+        cfg = self.read("state.json", {}).get("reviewer_config")
+        return dict(cfg) if isinstance(cfg, dict) else {}
+
+    def set_reviewer_config(self, updates, by, *, reset=False):
+        """Both the director and agents (while autopilot is on) may select the vision provider/model."""
+        self.check(by, "configure reviewer")
+        allowed = {"provider", "model", "url", "api_key_env", "think", "timeout",
+                   "agent_vision", "agent_model", "api", "local"}
+        with self.lock():
+            state = self.read("state.json", {})
+            cur = {} if reset else dict(state.get("reviewer_config") or {})
+            for k, v in (updates or {}).items():
+                if k not in allowed:
+                    raise ValueError(f"unknown reviewer config key {k!r}")
+                if k in ("api", "local") and isinstance(v, dict):
+                    merged = dict(cur.get(k) or {})
+                    for sk, sv in v.items():
+                        if sv is None or sv == "":
+                            merged.pop(sk, None)
+                        else:
+                            merged[sk] = sv
+                    if merged:
+                        cur[k] = merged
+                    else:
+                        cur.pop(k, None)
+                elif v is None or v == "":
+                    cur.pop(k, None)
+                else:
+                    cur[k] = v
+            if cur:
+                state["reviewer_config"] = cur
+            else:
+                state.pop("reviewer_config", None)
+            self.write("state.json", state)
+        self.emit("reviewer_config", by, reset=bool(reset), config=cur)
+        return cur
 
     def edit_sessions(self):
         """Studio heartbeats under .media-cooker/sessions/ (if any). Non-empty means the director may have edit.blend open."""

@@ -66,14 +66,25 @@ class Agency(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_reviewer_defaults_off_and_director_toggles(self):
-        self.assertFalse(api.reviewer(self.p))
-        self.assertTrue(api.reviewer(self.p, True))
+    def test_reviewer_defaults_on_and_director_toggles_and_anyone_configures_model(self):
+        self.assertTrue(api.reviewer(self.p))
         self.assertTrue(api.status(self.p)["reviewer"])
         self.assertFalse(api.reviewer(self.p, False))
+        self.assertTrue(api.reviewer(self.p, True))
         os.environ["COOKER_ACTOR"] = "agent:x"
         with self.assertRaises(ClaimError):
-            api.reviewer(self.p, True, by="agent:x")
+            api.reviewer(self.p, False, by="agent:x")
+        # Both director and AI agent can configure the specific local or API vision model
+        cfg = api.reviewer_config(self.p, provider="ollama", model="qwen3.8:27b", think=True, by="agent:x")
+        self.assertEqual(cfg["active"]["provider"], "ollama")
+        self.assertEqual(cfg["active"]["model"], "qwen3.8:27b")
+        self.assertTrue(cfg["active"]["think"])
+        cfg2 = api.reviewer_config(self.p, provider="openai", model="gpt-4o", by="director")
+        self.assertEqual(cfg2["active"]["provider"], "openai")
+        self.assertEqual(cfg2["active"]["model"], "gpt-4o")
+        self.assertEqual(cfg2["active"]["url"], "https://api.openai.com")
+        cfg3 = api.reviewer_config(self.p, reset=True, by="director")
+        self.assertIsNone(cfg3["active"])
 
     def test_where_lists_paths_for_shot_and_filename(self):
         w = api.where(self.p, "1.01")

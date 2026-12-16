@@ -30,6 +30,11 @@ def create(folder, kind="song", name=None):
     """A new project folder with a project.yaml. ComfyUI and Blender are filled in from COOKER_COMFY_ROOT and
     COOKER_BLENDER (or blender on PATH) when they are set; otherwise edit them in by hand."""
     import json
+    import shutil
+    if kind == "video":
+        kind = "film"
+    if kind not in ("song", "music_video", "film"):
+        raise ProjectError(f"unknown project kind {kind!r}; choose song, music_video, film, or video")
     root = Path(folder).expanduser().resolve()
     if (root / "project.yaml").exists():
         raise ProjectError(f"{root} already has a project.yaml")
@@ -37,6 +42,41 @@ def create(folder, kind="song", name=None):
     comfy = os.environ.get("COOKER_COMFY_ROOT", "")
     from .compat import find_blender
     blender = find_blender()
+    if kind == "film":
+        (root / "project.yaml").write_text(f"""name: {json.dumps(name or root.name)}
+kind: film                  # song | music_video (a song, then picture cut to it) | film
+fps: 24                     # lock at project start; changing later desyncs a frame-laid cut unless you retime strips
+working_size: [1280, 720]   # Qwen still working resolution (w, h)
+
+set: sets/set.blend         # Blender blocking set
+edit: edit.blend            # Blender VSE edit timeline
+
+comfy:
+  url: http://127.0.0.1:8188
+  root: {json.dumps(comfy)}       # the ComfyUI folder (holds input/, output/, user/)
+
+blender:
+  binary: {json.dumps(blender)}   # headless Blender binary for blocking boards and VSE edit
+  # hook: sets/board_hook.py      # optional per-project Blender blocking hook
+
+# still_style: "35mm cinema still, natural grain, practical lighting."
+# cast: {{}}
+# models:                   # optional per-stage model overrides (GGUF files auto-select UnetLoaderGGUF / CLIPLoaderGGUF)
+#   still:
+#     unet: qwen_image_edit_2511_fp8mixed.safetensors
+#   i2v:
+#     unet: ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors
+
+# allow_paid_nodes: false   # ComfyUI API nodes cost credits: true, or a list of node classes, to opt in
+""", encoding="utf-8", newline="\n")
+        made = ["project.yaml"]
+        for d in ("shots", "casting", "sets", "metaprompts", "recipes"):
+            (root / d).mkdir(exist_ok=True)
+            made.append(f"{d}/")
+        (root / "decisions.log").touch()
+        made.append("decisions.log")
+        return {"project": str(root), "kind": kind, "made": made}
+
     (root / "project.yaml").write_text(f"""name: {json.dumps(name or root.name)}
 kind: {kind}                # song | music_video (a song, then picture cut to it) | film
 fps: 24                     # lock at project start; changing later desyncs a frame-laid cut unless you retime strips
@@ -64,7 +104,7 @@ music:
     if kind == "music_video":
         (root / "shots").mkdir(exist_ok=True)
     (root / "decisions.log").touch()
-    return {"project": str(root), "made": ["project.yaml", "songs/", "decisions.log"]
+    return {"project": str(root), "kind": kind, "made": ["project.yaml", "songs/", "decisions.log"]
             + (["shots/"] if kind == "music_video" else [])}
 
 
@@ -75,6 +115,8 @@ def find(start=None):
     if start is not None:
         root = Path(start)
         if not (root / "project.yaml").is_file():
+            if (root / "production" / "project.yaml").is_file():
+                return Project(root / "production")
             raise ProjectError(f"no project.yaml in {root}")
         return Project(root)
     here = Path.cwd().resolve()

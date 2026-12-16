@@ -73,11 +73,33 @@ def state(project, checkpoint, unit=None, cast=None, records=None):
                 changed = decisions.changed_files(project, {"files": own})
                 if changed:
                     return State(checkpoint, "changed", rec, "changed since approval: " + ", ".join(changed))
+        if checkpoint == "C1" and unit is None and cast is None and rec.get("baseline") and rec["verdict"] == "approved" \
+                and decisions.baseline(project) != rec["baseline"]:
+            return State(
+                checkpoint, "changed", rec,
+                f"project baseline (project.yaml / metaprompts / recipes) changed since C1 approval (version {rec['baseline']})",
+            )
         if cast is not None and rec.get("canon") and rec["verdict"] == "approved" \
                 and decisions.canon(project, cast) != rec["canon"]:
             return State(checkpoint, "changed", rec, f"{cast}'s canon changed since approval (version {rec['canon']})")
         return State(checkpoint, rec["verdict"], rec)
     return State(checkpoint, "pending")
+
+
+def _c4_changed_files(project, unit, rec):
+    """Blocking files (and locked Ring-2 pipeline keys on shot.yaml) recorded at C4 that changed since approval."""
+    if not rec or rec.get("verdict") != "approved":
+        return []
+    from pathlib import Path
+    changed = []
+    if rec.get("files"):
+        own = {f: h for f, h in rec["files"].items() if unit.owns(f) and "blocking" in Path(f).parts}
+        if own:
+            changed.extend(decisions.changed_files(project, {"files": own}))
+    locked_map = rec.get("shot_locked") or {}
+    if unit.id in locked_map and decisions.shot_locked(unit) != locked_map[unit.id]:
+        changed.append(f"{project.rel(unit.folder / 'shot.yaml')} (locked pipeline keys)")
+    return changed
 
 
 def _c6_changed_files(project, unit, rec):
@@ -121,6 +143,10 @@ def unit_states(project, unit, records=None):
     c7_approved = raw[3].status == "approved"
     out, prev = [], None
     for s in raw:
+        if s.checkpoint == "C4" and s.status == "approved" and not c7_approved:
+            changed = _c4_changed_files(project, unit, s.record)
+            if changed:
+                s = State("C4", "changed", s.record, "changed since approval: " + ", ".join(changed))
         if s.checkpoint == "C6" and s.status == "approved" and not c7_approved:
             changed = _c6_changed_files(project, unit, s.record)
             if changed:

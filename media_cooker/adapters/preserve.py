@@ -1,20 +1,20 @@
 """take.preserve: lock small set dressing through mid-roll LTX guides.
 
-LTX i2v only image-guides the start frame and optional end frame. Tiny props (a calabash on a
-side table, ~2% of frame) sit outside that lock for most of the take, so the model completes a
-partial rim as a teapot/kettle. Prompt negatives cannot beat that prior.
+LTX i2v only image-guides the start frame and optional end frame. Small props (~2% of frame)
+sit outside that lock for most of the take, so prompt negatives alone cannot hold their shape.
 
-Mirror still_preserve: an ID matte (#00FF00) names the pixels to keep. Cooker builds mid-roll
-guide stills and feeds them to LTXVAddGuide.
+Mirror still_preserve: a color-keyed ID matte (default `#00FF00`, configurable via `color`)
+names the pixels to keep. Cooker builds mid-roll guide stills and feeds them to LTXVAddGuide.
 
 shot.yaml:
   take:
     preserve:
-      - id: shots/1.06/stills/1.06_calabash_id.png   # green matte, same size as the source still
-        source: shots/1.06/stills/1.06_start_s2.png  # defaults to take.start
+      - id: shots/<shot>/stills/<unit>_prop_id.png   # color-keyed matte, same size as source still
+        source: shots/<shot>/stills/<unit>_start_s2.png  # defaults to take.start
+        color: "#00FF00"                             # optional; defaults to project/built-in #00FF00
         at: [0.15, 0.3, 0.45]                        # fractions of the take, or absolute frame ints
         strength: 0.85
-        mode: plate                                 # plate | start (see build_guide)
+        mode: plate                                  # plate | start (see build_guide)
 
 mode plate: lerp start→end (or start alone), paste source pixels through the ID matte at the
 matte's location — holds prop appearance while the rest of the frame can move.
@@ -23,6 +23,8 @@ mode start: use the whole start still as the guide (stronger set lock; can freez
 from pathlib import Path
 
 from PIL import Image, ImageFilter
+
+from .. import metaprompts
 
 
 def frame_index(at, frames):
@@ -42,16 +44,16 @@ def frame_index(at, frames):
     return idx
 
 
-def id_mask(id_path, size):
-    """#00FF00 ID matte → L mask at `size`. Same convention as still_preserve."""
+def id_mask(id_path, size, color="#00FF00", tol=48):
+    """Color-keyed ID matte (default `#00FF00`) → L mask at `size`. Same convention as still_preserve."""
     id_im = Image.open(id_path).convert("RGB").resize(size, Image.NEAREST)
+    target = metaprompts.parse_hex_color(color)
     mask = Image.new("L", size, 0)
     mp, ip = mask.load(), id_im.load()
     hits = 0
     for y in range(size[1]):
         for x in range(size[0]):
-            r, g, b = ip[x, y]
-            if r < 40 and g > 200 and b < 40:
+            if metaprompts.color_matches(ip[x, y], target, tol=tol):
                 mp[x, y] = 255
                 hits += 1
     return mask, hits
@@ -104,9 +106,10 @@ def build(project, unit, take, frames, out_dir):
         if not src_path.is_file():
             raise FileNotFoundError(f"{unit.id}: take.preserve source missing: {spec.get('source', take['start'])}")
         source = Image.open(src_path).convert("RGB").resize(start.size, Image.LANCZOS)
-        mask, hits = id_mask(id_path, start.size)
+        color, tol = metaprompts.preserve_color(project, spec, unit)
+        mask, hits = id_mask(id_path, start.size, color=color, tol=tol)
         if hits < 64:
-            raise ValueError(f"{unit.id}: take.preserve id {spec['id']} has no #00FF00 region ({hits} px)")
+            raise ValueError(f"{unit.id}: take.preserve id {spec['id']} has no {color} region ({hits} px)")
         strength = float(spec.get("strength", 0.85))
         mode = spec.get("mode", "plate")
         ats = spec["at"] if isinstance(spec["at"], (list, tuple)) else [spec["at"]]

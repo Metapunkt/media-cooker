@@ -12,13 +12,23 @@ import json
 import shutil
 from pathlib import Path
 
-from . import compat, datasets, decisions, gates, guards, jobs, shots, songs
+from . import compat, datasets, decisions, gates, guards, jobs, proposals as proposals_mod, shots, songs
 from .project import find
-from .runtime import ClaimError, Runtime, actor_default, is_director
+import importlib as _importlib
+from . import runtime as _runtime_mod
+if not hasattr(_runtime_mod.Runtime, "auto_reroll"):
+    _importlib.reload(_runtime_mod)
+    _importlib.reload(guards)
+from .runtime import ClaimError, Runtime, actor_default, is_direct_director, is_director
 
 __all__ = ["project", "status", "shot_get", "shot_set", "media", "where", "approve", "log", "conform", "claim",
-           "release", "autopilot", "reviewer", "review", "voice_pack", "submit", "jobs_list", "job", "cancel",
-           "stop", "events", "song", "ClaimError", "ConflictError"]
+           "release", "autopilot", "auto_reroll", "reviewer", "reviewer_config", "review", "review_inspect", "review_verdict", "preflight",
+           "propose", "proposals", "proposal_resolve", "proposal_apply", "skills_list", "skill_get", "inspect_crop",
+           "voice_pack", "submit", "jobs_list", "job", "cancel", "stop", "events", "song",
+           "ClaimError", "ConflictError", "AGENT_LOCKED_SHOT_KEYS"]
+
+# Ring-2 boundary (ADR 0006): non-director agents cannot thrash raw sampler/pipeline knobs per shot.
+AGENT_LOCKED_SHOT_KEYS = frozenset(decisions.LOCKED_SHOT_KEYS)
 
 
 class ConflictError(Exception):
@@ -66,12 +76,22 @@ def status(p, shot=None):
     records = decisions.read(p)
     rt = Runtime(p)
     hook = (p.config.get("blender") or {}).get("hook")
+    from . import vision
     from .harness import route
     kind = p.config.get("kind", "film")
+    try:
+        vcfg = vision.resolve_config(p)
+    except Exception:
+        vcfg = None
     out = {"project": p.name, "root": str(p.root), "hook": str(p.root / hook) if hook else None,
-           "fps": p.config.get("fps", 24), "autopilot": rt.autopilot(), "reviewer": rt.reviewer(),
+           "fps": p.config.get("fps", 24), "autopilot": rt.autopilot(),
+           "auto_reroll": rt.auto_reroll(), "auto_reroll_max": guards.AUTO_REROLL_MAX,
+           "reviewer": rt.reviewer(),
+           "reviewer_config": ({"provider": vcfg["provider"], "model": vcfg["model"]} if vcfg else None),
            "claims": rt.claims(), "edit_sessions": rt.edit_sessions(),
            "jobs": jobs.all_jobs(rt, active_only=True), "gates": [], "units": [], "next": None,
+           "open_proposals": len(proposals_mod.list_proposals(p, status="open")),
+           "retrospective_required": False,
            "harness": route(kind)}
     if datasets.root(p).is_dir():
         out["datasets"] = datasets.status(p, records)
@@ -89,7 +109,7 @@ def status(p, shot=None):
 
     def gate(c, cast=None):
         s = gates.state(p, c, cast=cast, records=records)
-        out["gates"].append({"checkpoint": c, "name": gates.CHECKPOINTS[c][0], "cast": cast, "status": s.status})
+        out["gates"].append({"checkpoint": c, "name": gates.CHECKPOINTS[c][0], "cast": cast, "status": s.status, "detail": s.detail})
         if s.status != "approved":
             nxt.append(((0, 0), {"shot": None, "unit": None, "checkpoint": c, "job": None,
                                  "action": gates.NEXT[c].format(cast=cast),
@@ -104,7 +124,11 @@ def status(p, shot=None):
         units = units_for(p, shot)
     for idx, u in enumerate(units, 1):
         states = gates.unit_states(p, u, records)
+        retro = proposals_mod.retrospective_status(p, u, "stills")
+        if retro["retrospective_required"]:
+            out["retrospective_required"] = True
         out["units"].append({"id": u.id, "shot": u.shot, "scene": u.scene, "route": u.route,
+                             "retrospective_required": retro["retrospective_required"],
                              "states": [{"checkpoint": s.checkpoint, "status": s.status, "detail": s.detail}
                                         for s in states]})
         first = next((s for s in states if s.status != "approved"), None)
@@ -252,10 +276,11 @@ def _parse_value(value):
     return parsed
 
 
-def shot_set(p, unit, key, value, by=None, expect=None):
+def shot_set(p, unit, key, value, by=None, expect=None, *, expected_rev=None):
     """Set one value in a shot card, keeping its comments and layout. key is dotted, relative to the unit
     (take.prompt, camera.lens); value is YAML text. With expect, refuse if the file changed since that hash."""
     by = by or actor_default()
+    expect = expect or expected_rev
     rt = Runtime(p)
     u, path = _card(p, unit)
     rt.check(by, "edit shot cards", u.shot)
@@ -271,13 +296,26 @@ def shot_set(p, unit, key, value, by=None, expect=None):
             if node is None:
                 raise LookupError(f"no unit {u.id} in {p.rel(path)}")
         *parents, last = key.split(".")
-        if last == "still_keep":
+        top_key = key.split(".", 1)[0]
+        from . import metaprompts as _mp
+        if not is_direct_director(by) and last == "still_keep":
             raise ValueError("still_keep is part of the stills route and is not set from the chat")
-        if (last in {"still_denoise", "still_refs"} or key.startswith("still.")) and not u.cast \
-                and u.data.get("face_visible", True) is False and not u.data.get("still_keep"):
+        if not is_direct_director(by) and (top_key in AGENT_LOCKED_SHOT_KEYS or last in AGENT_LOCKED_SHOT_KEYS):
             raise ValueError(
-                "Cooker builds this still from the blocking frame and lookdev/outfit_hero_faceless.png. "
-                "Edit framing or picture, then submit stills.")
+                f"{key!r} is a locked pipeline/sampler parameter (ADR 0006) and cannot be tuned per-shot by {by}. "
+                "Select a declared project recipe via 'still_recipe' or submit a proposal via `propose(kind='recipe', ...)` "
+                "and inform the director."
+            )
+        _recipe_hit = _mp.resolve_still_recipe(p, u, "start")
+        if not is_direct_director(by) and _recipe_hit is not None:
+            _rname, _rspec = _recipe_hit
+            _locked = set(_rspec.get("locked_fields") or ())
+            if last in _locked or any(key.startswith(f"{lf}.") for lf in _locked):
+                _msg = str(
+                    _rspec.get("locked_fields_message")
+                    or f"This shot uses project still recipe {_rname!r}, which locks {sorted(_locked)}."
+                )
+                raise ValueError(_msg)
         for k in parents:
             if node.get(k) is None:
                 node[k] = {}
@@ -304,6 +342,20 @@ def shot_set(p, unit, key, value, by=None, expect=None):
             dirty = p.root / ".media-cooker" / "tmp" / f"block_dirty_{u.shot}"
             dirty.parent.mkdir(parents=True, exist_ok=True)
             dirty.write_text(u.id, encoding="utf-8", newline="\n")
+        if is_direct_director(by) and (top_key in AGENT_LOCKED_SHOT_KEYS or last in AGENT_LOCKED_SHOT_KEYS):
+            fresh_units = units_for(p, u.shot)
+            s4 = gates.state(p, "C4", fresh_units[0])
+            if s4.status == "approved" and s4.record and (s4.record.get("shot_locked") or {}):
+                decisions.append(
+                    p,
+                    "C4",
+                    s4.record["scope"],
+                    "approved",
+                    f"{s4.record['note']} [director updated {key}]",
+                    files=list((s4.record.get("files") or {}).keys()),
+                    by=by,
+                    extra={"shot_locked": {x.id: decisions.shot_locked(x) for x in fresh_units}},
+                )
     rt.emit("shot_set", by, shot=u.shot, unit=u.id, key=key)
     return {"unit": u.id, "key": key, "old": old if old is None or isinstance(old, (str, int, float, bool)) else str(old),
             "new": parsed, "hash": new_hash, "changed": True}
@@ -344,6 +396,11 @@ def job_outcome(p, job):
     if job.get("status") == "done" and isinstance(res, dict):
         rev = res.get("review") if isinstance(res.get("review"), dict) else None
         if rev and rev.get("may_present") is False:
+            if rev.get("action") == "inspect_required":
+                return (
+                    "AWAITING steering-agent vision review (may_present=false): inspect candidate images at full "
+                    "resolution (`cooker review <shot> --verdict <json|file>` or MCP `review_inspect` -> `review_verdict`)."
+                )
             hint = rev.get("fix_hint") or "inspect the review report"
             return (f"HELD by present gate (may_present=false): do not show to the director. "
                     f"Apply fix_hint and re-run: {hint}")
@@ -353,6 +410,8 @@ def job_outcome(p, job):
             cands = ", ".join(f"{k}: {v}" for k, v in res["candidates"].items())
             return f"sheet: {res['sheet']} (candidates {cands}). Open {res['sheet']} with view to inspect passing seeds."
         if "takes" in res and "sheet" in res:
+            if not res.get("sheet"):
+                return "no presentable takes sheet was produced."
             tks = ", ".join(res["takes"])
             return f"sheet: {res['sheet']} (takes: {tks}). Open {res['sheet']} with view or call review to watch them."
         if "frames" in res and "sheet" in res:
@@ -510,15 +569,19 @@ def media(p, shot):
         for u in units:
             held += [p.rel(f) for f in sorted(hold.glob(f"{u.id}_*.png"), key=lambda f: f.stat().st_mtime)]
     quarantined = []
-    qdir = folder / "stills" / "_failed_gate"
-    if qdir.is_dir():
-        for u in units:
-            quarantined += [p.rel(f) for f in sorted(qdir.glob(f"{u.id}_*.png"), key=lambda f: f.stat().st_mtime)]
-    c5_open = any(gates.state(p, "C5", u, records=records).status != "approved" for u in units)
+    for sub, pat in (("stills", "*.png"), ("takes", "*.mp4")):
+        qdir = folder / sub / "_failed_gate"
+        if qdir.is_dir():
+            for u in units:
+                quarantined += [p.rel(f) for f in sorted(qdir.glob(f"{u.id}_{pat}"), key=lambda f: f.stat().st_mtime)]
+    c5_open = any(
+        {s.checkpoint: s.status for s in gates.unit_states(p, u, records=records)}.get("C5") != "approved"
+        for u in units
+    )
     look, aside, cut = _guide(out["stills"], out["takes"], held, out["sheets"], c5_open)
     for path in quarantined:
         aside.append({"path": path, "note": "quarantined in _failed_gate (failed present gate)"})
-    rev_hold = _review_hold(p, out["shot"], stage="C5") if c5_open else None
+    rev_hold = _review_hold(p, out["shot"], stage="C5" if c5_open else "C7")
     if rev_hold:
         look = None
         out["review_hold"] = {
@@ -588,9 +651,29 @@ def approve(p, checkpoint, scope, note, files=(), verdict="approved", by=None):
     gates.check_scope(checkpoint, scope)
     if checkpoint in gates.FILE_CHECKPOINTS and verdict == "approved" and not files:
         raise gates.GateError(f"{checkpoint} approves files: pass each approved file")
+    if checkpoint == "C4" and verdict == "approved" and scope.startswith("shot:"):
+        try:
+            c4_units = units_for(p, scope.split(":", 1)[1])
+            if not files:
+                auto = [
+                    p.rel(f)
+                    for u in c4_units
+                    for f in sorted((u.folder / "blocking").glob(f"{u.id}_*_preview.png"))
+                    if f.is_file()
+                ]
+                if auto:
+                    files = auto
+        except LookupError:
+            c4_units = []
+    else:
+        c4_units = []
     who = by if is_director(by) or verdict == "note" else f"director (via {by})"
     extra = None
-    if checkpoint in ("C3", "D1") and verdict != "note":
+    if checkpoint == "C1" and scope == "project" and verdict != "note":
+        extra = {"baseline": decisions.baseline(p)}
+    elif checkpoint == "C4" and verdict == "approved" and c4_units and is_direct_director(by):
+        extra = {"shot_locked": {u.id: decisions.shot_locked(u) for u in c4_units}}
+    elif checkpoint in ("C3", "D1") and verdict != "note":
         cast = scope.split(":", 1)[1] if checkpoint == "C3" else \
             datasets.config(p, scope.split(":", 1)[1].split("/")[0]).get("cast")
         version = decisions.canon(p, cast) if cast else None
@@ -655,19 +738,232 @@ def autopilot(p, on=None, by=None):
     return rt.autopilot() if on is None else rt.set_autopilot(on, by or actor_default())
 
 
+def auto_reroll(p, on=None, by=None):
+    """Show or set autonomous re-roll on review holds (max 2 re-rolls). Director-only to toggle."""
+    rt = Runtime(p)
+    return rt.auto_reroll() if on is None else rt.set_auto_reroll(on, by or actor_default())
+
+
 def reviewer(p, on=None, by=None):
-    """Show or set the independent objective reviewer (default off). Does not approve takes."""
+    """Show or set the independent objective reviewer (default on). Director-only to toggle. Never approves takes."""
     rt = Runtime(p)
     return rt.reviewer() if on is None else rt.set_reviewer(on, by or actor_default())
 
 
-def review(p, shot, present=False, vision=None):
+def reviewer_config(p, *, provider=None, model=None, url=None, api_key_env=None, think=None, timeout=None,
+                    agent_vision=None, agent_model=None, api=None, local=None,
+                    reset=False, by=None):
+    """Show or configure the vision reviewer routing (auto | agent | ollama | openai | anthropic | gemini).
+    Both the director and AI agents (while autopilot is on) may set provider/model and fallback tiers."""
+    from . import vision
+    rt = Runtime(p)
+    updates = {
+        k: v for k, v in (
+            ("provider", provider),
+            ("model", model),
+            ("url", url),
+            ("api_key_env", api_key_env),
+            ("think", think),
+            ("timeout", timeout),
+            ("agent_vision", agent_vision),
+            ("agent_model", agent_model),
+            ("api", api),
+            ("local", local),
+        ) if v is not None
+    }
+    if updates or reset:
+        if "provider" in updates:
+            prov = str(updates["provider"]).strip().lower()
+            if prov not in vision.PROVIDERS:
+                raise ValueError(f"unknown reviewer provider {prov!r}; choose from {', '.join(vision.PROVIDERS)}")
+            updates["provider"] = prov
+        if isinstance(updates.get("api"), dict) and updates["api"].get("provider"):
+            ap = str(updates["api"]["provider"]).strip().lower()
+            if ap not in vision.API_PROVIDERS:
+                raise ValueError(f"unknown reviewer api provider {ap!r}; choose from {', '.join(vision.API_PROVIDERS)}")
+            updates["api"] = {**updates["api"], "provider": ap}
+        rt.set_reviewer_config(updates, by or actor_default(), reset=bool(reset))
+    routing = vision.describe_routing(p, caller=by)
+    return {"reviewer": rt.reviewer(), "active": routing["active"], "routing": routing, "override": rt.reviewer_config()}
+
+
+def review(p, shot, present=False, vision=None, *, provider=None, model=None, quarantine=False,
+           caller=None, agent_vision=None):
     """Run objective checks for a shot. Never writes approved/rejected.
 
-    present=True: pre-present gate (heuristics + optional vision); see may_present / fix_hint.
+    present=True: fail-closed pre-present gate (provenance + heuristics + vision); see may_present / fix_hint.
     """
     from . import review as review_mod
-    return review_mod.run(p, shot, present=bool(present), vision=vision)
+    return review_mod.run(p, shot, present=bool(present), vision=vision,
+                          provider=provider, model=model, quarantine=bool(quarantine),
+                          caller=caller, agent_vision=agent_vision)
+
+
+def review_inspect(p, shot):
+    """Return a compact, self-contained vision-inspection packet for `shot` without reading `.media-cooker/reviews/` files directly."""
+    path = p.root / ".media-cooker" / "reviews" / f"{shot}.json"
+    rep = None
+    if path.is_file():
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and (cached.get("agent_review_requests") or cached.get("pending_agent_vision")):
+                rep = cached
+        except (OSError, json.JSONDecodeError):
+            rep = None
+    if rep is None:
+        rep = review(p, shot, present=True, caller="agent:mcp", agent_vision=True)
+    items = rep.get("agent_review_requests") or (rep.get("pending_agent_vision") or {}).get("items") or []
+    stage = rep.get("stage") or (items[0].get("stage") if items else None)
+    instructions = (rep.get("pending_agent_vision") or {}).get("instructions")
+    if not instructions and items:
+        instructions = (
+            f"Inspect every image listed in items[].images at full resolution (use inspect_crop for 1:1 details). "
+            f"Submit verdicts via review_verdict(shot={shot!r}, verdicts=[...]). "
+            f"For passing candidates (fit_to_show=true), populate every field shown in items[].required_schema. "
+            f"For failed candidates, you may submit a compact fail-closed hold: "
+            f'{{"file": "<path or sN>", "hold": true, "defects": ["<concrete defect >=10 chars>"]}}.'
+        )
+    return {
+        "shot": shot,
+        "stage": stage,
+        "may_present": rep.get("may_present"),
+        "action": rep.get("action") or ("inspect_required" if items else "complete"),
+        "fix_hint": rep.get("fix_hint"),
+        "items": items,
+        "instructions": instructions,
+        "candidates": [
+            {
+                "file": c.get("file"),
+                "status": c.get("status"),
+                "ok": c.get("status") == "pass" if c.get("status") in ("pass", "fail") else c.get("ok"),
+                "defects": c.get("issues") or c.get("defects") or [],
+                "metrics": {
+                    k: c[k]
+                    for k in ("board_mad", "board_tile_mad", "layout_corr", "subject_mad", "preserve_mad")
+                    if k in c
+                } or (c.get("metrics") or {}),
+            }
+            for c in (rep.get("candidates") or [])
+        ],
+    }
+
+
+def review_verdict(p, shot, payload, *, by=None, model=None, finalize=True):
+    """Submit a steering vision-capable agent's structured verdict(s) for pending candidates."""
+    from . import review as review_mod
+    return review_mod.submit_verdict(p, shot, payload, by=by or actor_default(), model=model, finalize=finalize)
+
+
+def preflight(p, shot):
+    """Pre-flight audit of a shot's exact staged pictures, assembled prompt, structural risks, and open director flags."""
+    from . import preflight as preflight_mod
+    return preflight_mod.check(p, shot)
+
+
+def propose(p, kind: str, summary: str, *, target: str = "", shot: str | None = None,
+            evidence: list[str] | None = None, patch: dict | None = None,
+            with_approval_url: bool = False, by: str | None = None):
+    """Record a director-reviewed baseline/harness proposal without mutating locked config mid-shot.
+
+    Optionally carries a structured `patch` (`shot_set`, `shot_sets`, `recipe`) and, when
+    `with_approval_url=True` (used by MCP/long-lived servers), attaches an IDE-agnostic
+    localhost approval URL (`approval_url`) plus CLI fallback (`cli_command`).
+    """
+    rec = proposals_mod.propose(
+        p, kind, summary, target=target, shot=shot, evidence=evidence, patch=patch, by=by or actor_default()
+    )
+    out = dict(rec)
+    out["cli_command"] = f"cooker proposals --apply {rec['id']}"
+    if with_approval_url:
+        from . import approval_web
+        out["approval_url"] = approval_web.register_proposal_url(p, rec["id"])
+    return out
+
+
+def proposals(p, *, status: str | None = None):
+    """List baseline/harness proposals recorded in `.media-cooker/proposals.jsonl`."""
+    return proposals_mod.list_proposals(p, status=status)
+
+
+def proposal_resolve(p, proposal_id: str, status: str, *, note: str = "", by: str | None = None):
+    """Resolve an open proposal (`accepted`, `deferred`, or `rejected`); director-only."""
+    return proposals_mod.resolve(p, proposal_id, status, note=note, by=by or actor_default())
+
+
+def proposal_apply(p, proposal_id: str, *, note: str = "", by: str | None = None):
+    """Apply an open proposal's structured patch and re-stamp C1/C4 locks; director-only (ADR 0008)."""
+    return proposals_mod.apply_proposal(p, proposal_id, note=note, by=by or actor_default())
+
+
+def skills_list():
+    """List all built-in Media Cooker procedural skills without requiring filesystem access to the repo."""
+    from . import harness
+    return harness.list_skills()
+
+
+def skill_get(name: str):
+    """Return the full markdown content of a built-in Media Cooker skill."""
+    from . import harness
+    return harness.get_skill(name)
+
+
+def inspect_crop(p, path: str, box: list[float] | None = None, *, compare_to: str | None = None, max_size: int = 1200):
+    """Return `(jpeg_bytes, meta)` for a 1:1 crop (or side-by-side comparison) inside `p.root`."""
+    from PIL import Image
+    root = p.root.resolve()
+
+    def _load(rel_or_abs: str) -> tuple[Image.Image, str]:
+        raw = Path(rel_or_abs)
+        cand = (raw if raw.is_absolute() else (root / raw)).resolve()
+        try:
+            rel = str(cand.relative_to(root))
+        except ValueError as exc:
+            raise ValueError(f"inspect_crop path must stay inside project root ({root}): {rel_or_abs}") from exc
+        if not cand.is_file():
+            raise FileNotFoundError(f"image not found: {rel}")
+        return Image.open(cand).convert("RGB"), rel
+
+    def _crop(im: Image.Image, spec: list[float] | None) -> tuple[Image.Image, list[int]]:
+        w, h = im.size
+        if not spec:
+            return im, [0, 0, w, h]
+        if len(spec) != 4:
+            raise ValueError("box must be [x0, y0, x1, y1] (normalized 0..1 or pixel coordinates)")
+        x0, y0, x1, y1 = [float(v) for v in spec]
+        if max(abs(x0), abs(y0), abs(x1), abs(y1)) <= 1.0 and x1 <= 1.0 and y1 <= 1.0:
+            px = [int(round(x0 * w)), int(round(y0 * h)), int(round(x1 * w)), int(round(y1 * h))]
+        else:
+            px = [int(round(x0)), int(round(y0)), int(round(x1)), int(round(y1))]
+        px[0] = max(0, min(w - 1, px[0]))
+        px[1] = max(0, min(h - 1, px[1]))
+        px[2] = max(px[0] + 1, min(w, px[2]))
+        px[3] = max(px[1] + 1, min(h, px[3]))
+        return im.crop(tuple(px)), px
+
+    im_a, rel_a = _load(path)
+    crop_a, px_a = _crop(im_a, box)
+    meta = {"path": rel_a, "pixel_box": px_a, "source_size": list(im_a.size)}
+    out_im = crop_a
+    if compare_to:
+        im_b, rel_b = _load(compare_to)
+        crop_b, px_b = _crop(im_b, box)
+        if crop_b.size != crop_a.size:
+            crop_b = crop_b.resize(crop_a.size, Image.Resampling.LANCZOS)
+        gap = 8
+        canvas = Image.new("RGB", (crop_a.width * 2 + gap, crop_a.height), (24, 24, 24))
+        canvas.paste(crop_a, (0, 0))
+        canvas.paste(crop_b, (crop_a.width + gap, 0))
+        out_im = canvas
+        meta["compare_to"] = rel_b
+        meta["compare_pixel_box"] = px_b
+    cap = max(128, int(max_size or 1200))
+    if max(out_im.size) > cap:
+        out_im = out_im.copy()
+        out_im.thumbnail((cap, cap), Image.Resampling.LANCZOS)
+    meta["output_size"] = list(out_im.size)
+    buf = io.BytesIO()
+    out_im.save(buf, format="JPEG", quality=92)
+    return buf.getvalue(), meta
 
 
 def voice_pack(p, cast_name, out=None):
@@ -704,16 +1000,95 @@ def gate_for_job(p, kind, shot):
             gates.require(p, u, need)
             if kind == "takes":
                 gates.verify_take_inputs(p, u)
+        if kind == "stills":
+            pf = preflight(p, units[0].shot)
+            if pf.get("errors"):
+                raise gates.GateError("preflight failed:\n  " + "\n  ".join(pf["errors"]))
 
 
-def submit(p, kind, shot, args=(), by=None, chat=None):
-    """Queue a GPU or headless Blender job for a shot or unit; the worker runs `cooker <kind> <shot> <args>`."""
+def request_approval(p, checkpoint: str, scope: str, *, verdict: str = "approved",
+                     files=(), note: str = "", summary: str = "") -> dict:
+    """Issue a one-click localhost `approval_url` (plus fallback CLI command) for a checkpoint approval or hold-streak reset."""
+    gates.check_scope(checkpoint, scope)
+    from . import approval_web
+    url = approval_web.register_decision_url(
+        p, checkpoint, scope,
+        verdict=verdict,
+        files=list(files or ()),
+        note=note,
+        summary=summary,
+    )
+    cli = f"cooker approve {checkpoint} {scope}"
+    if verdict != "approved":
+        cli += f" --verdict {verdict}"
+    for f in (files or ()):
+        cli += f" --file {f}"
+    if note:
+        cli += f" --note {note!r}"
+    dec_id = url.split("/decision/", 1)[1].split("?", 1)[0] if "/decision/" in url else ""
+    return {
+        "decision_id": dec_id,
+        "checkpoint": checkpoint,
+        "scope": scope,
+        "verdict": verdict,
+        "files": list(files or ()),
+        "approval_url": url,
+        "cli_command": cli,
+    }
+
+
+def wait_approval(p, approval_id: str, *, wait_sec: float = 45.0) -> dict:
+    """Wait up to `wait_sec` seconds for a localhost approval (`dec-...` or `prop-...`) to be clicked in the browser.
+
+    Also detects proposals resolved out-of-band via CLI (`cooker proposals --apply`).
+    """
+    from . import approval_web, proposals as prop_mod
+    item_id = str(approval_id or "").strip()
+    if not item_id:
+        raise ValueError("approval_id is required")
+    existing = approval_web.get_resolution(item_id)
+    if existing is not None:
+        return {"status": "resolved", **existing}
+    if item_id.startswith("prop-"):
+        rec = prop_mod.get_proposal(p, item_id)
+        if rec and rec.get("status") != "open":
+            return {
+                "status": "resolved",
+                "id": item_id,
+                "kind": "proposal",
+                "resolution": rec.get("status"),
+                "by": rec.get("resolved_by") or "director",
+                "note": rec.get("resolution_note") or "",
+            }
+    res = approval_web.wait_for_resolution(item_id, timeout=float(wait_sec))
+    if res.get("status") == "pending" and item_id.startswith("prop-"):
+        rec = prop_mod.get_proposal(p, item_id)
+        if rec and rec.get("status") != "open":
+            return {
+                "status": "resolved",
+                "id": item_id,
+                "kind": "proposal",
+                "resolution": rec.get("status"),
+                "by": rec.get("resolved_by") or "director",
+                "note": rec.get("resolution_note") or "",
+            }
+    return res
+
+
+def submit(p, kind, shot, args=(), by=None, chat=None, *, wait_sec=0.0):
+    """Queue a GPU or headless Blender job for a shot or unit; optionally block up to `wait_sec` seconds."""
+    if kind == "conform":
+        results = conform(p, shot, by=by)
+        return {"status": "done", "kind": "conform", "shot": shot, "results": results}
     gate_for_job(p, kind, shot)
     args = list(args)
     seeds = seed_list(args[args.index("--seeds") + 1]) if "--seeds" in args[:-1] else None
     if "--sheet-only" not in args:
         guards.rounds(p, units_for(p, shot), kind, seeds)
-    return jobs.submit(Runtime(p), kind, shot, args, by or actor_default(), shot=shot_of(p, shot), chat=chat)
+    queued = jobs.submit(Runtime(p), kind, shot, args, by or actor_default(), shot=shot_of(p, shot), chat=chat)
+    if wait_sec and float(wait_sec) > 0:
+        return job(p, queued["id"], tail=40, wait_sec=float(wait_sec))
+    return queued
 
 
 def song(p, action, song_id=None, by=None, **opts):
@@ -765,18 +1140,40 @@ def jobs_list(p, active_only=False):
     return jobs.all_jobs(Runtime(p), active_only)
 
 
-def job(p, job_id):
-    return jobs.get(Runtime(p), job_id)
+def job(p, job_id, *, tail=0, wait_sec=0.0):
+    rt = Runtime(p)
+    j = (
+        jobs.wait(rt, job_id, poll=0.5, timeout=float(wait_sec))
+        if wait_sec and float(wait_sec) > 0
+        else jobs.get(rt, job_id)
+    )
+    if not tail or int(tail) <= 0:
+        return j
+    out = dict(j)
+    log_path = p.root / j.get("log", f".media-cooker/jobs/{job_id}.log")
+    if log_path.is_file():
+        lines = log_path.read_text(errors="replace", encoding="utf-8").splitlines()
+        out["log_tail"] = "\n".join(lines[-int(tail):])
+    else:
+        out["log_tail"] = ""
+    out["outcome"] = job_outcome(p, j)
+    return out
 
 
 def cancel(p, job_id, by=None):
     return jobs.cancel(Runtime(p), job_id, by or actor_default())
 
 
-def stop(p, by=None):
-    cancelled, lines = jobs.stop_all(Runtime(p), by or actor_default())
+def stop(p, by=None, *, reason=None):
+    who = by or actor_default()
+    cancelled, lines = jobs.stop_all(Runtime(p), who)
+    if reason:
+        Runtime(p).emit("stop", who, reason=str(reason), cancelled=cancelled)
     return {"cancelled": cancelled, "stopped": lines}
 
 
-def events(p, since=0):
-    return Runtime(p).events(since)
+def events(p, since=0, *, limit=0):
+    res = Runtime(p).events(since)
+    if limit and int(limit) > 0 and isinstance(res, list):
+        return res[-int(limit):]
+    return res
