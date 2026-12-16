@@ -481,6 +481,17 @@ TOOLS = [
         "name": "present_check", "description": "Run Cooker's pre-present objective gate on a shot (may_present, fix_hint, failing candidates). Never approves.",
         "parameters": {"type": "object", "properties": {"shot": {"type": "string"}}, "required": ["shot"]}}},
     {"type": "function", "function": {
+        "name": "preflight", "description": "Audit a shot BEFORE generating: resolved sampler/workflow, negative_prompt, prompt word count, Picture 1..N stack, exposure check, retrospective status, and open director flags.",
+        "parameters": {"type": "object", "properties": {"shot": {"type": "string"}}, "required": ["shot"]}}},
+    {"type": "function", "function": {
+        "name": "propose", "description": "Record a baseline/harness improvement proposal (`recipe`, `metaprompt`, `skill`, `harness_primitive`, `canon`) without mutating locked config mid-shot. Always inform the director after proposing.",
+        "parameters": {"type": "object", "properties": {
+            "kind": {"type": "string", "enum": ["recipe", "metaprompt", "skill", "harness_primitive", "canon"]},
+            "summary": {"type": "string"},
+            "target": {"type": "string"},
+            "shot": {"type": "string"},
+            "evidence": {"type": "array", "items": {"type": "string"}}}, "required": ["kind", "summary"]}}},
+    {"type": "function", "function": {
         "name": "scene", "description": "List objects and materials in the open Blender scene. q narrows by name.",
         "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": []}}},
     {"type": "function", "function": {
@@ -639,13 +650,14 @@ def _call(p, name, args, by, scene, session=None):
     if name == "shot_get":
         return _clip(api.shot_get(p, args["shot"])), [], []
     if name == "shot_set":
+        tool_by = "director (via agent:studio-chat)" if str(by or "").startswith("director") and "(via " not in str(by) else by
         expect = args.get("expect")
         if expect and (not isinstance(expect, str) or len(expect) != 16):
             expect = None
         try:
-            res = api.shot_set(p, args["unit"], args["key"], args["value"], by, expect)
+            res = api.shot_set(p, args["unit"], args["key"], args["value"], tool_by, expect)
         except api.ConflictError:
-            res = api.shot_set(p, args["unit"], args["key"], args["value"], by, None)
+            res = api.shot_set(p, args["unit"], args["key"], args["value"], tool_by, None)
         return _clip(res), [], []
     if name == "media":
         return _clip(api.media(p, args["shot"])), [], []
@@ -669,6 +681,18 @@ def _call(p, name, args, by, scene, session=None):
         return f"The open Sequencer will get {args['unit']}'s takes.", [{"op": "review", "unit": args["unit"]}], []
     if name == "present_check":
         return _clip(api.review(p, args["shot"], present=True)), [], []
+    if name == "preflight":
+        return _clip(api.preflight(p, args["shot"])), [], []
+    if name == "propose":
+        tool_by = "director (via agent:studio-chat)" if str(by or "").startswith("director") and "(via " not in str(by) else by
+        res = api.propose(
+            p, args["kind"], args["summary"],
+            target=args.get("target") or "",
+            shot=args.get("shot") or None,
+            evidence=args.get("evidence") or None,
+            by=tool_by,
+        )
+        return _clip(res), [], []
     if name == "view":
         rel = args["path"]
         f = _watch(p, rel)

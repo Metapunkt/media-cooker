@@ -301,6 +301,17 @@ class COOKER_OT_autopilot(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class COOKER_OT_auto_reroll(bpy.types.Operator):
+    bl_idname = "cooker.auto_reroll"
+    bl_label = "Auto-reroll"
+    bl_description = "Allow steering agents up to 2 autonomous re-rolls on review holds before presenting failure to the director"
+    on: BoolProperty()
+
+    def execute(self, context):
+        client.run(["auto-reroll", "on" if self.on else "off"])
+        return {"FINISHED"}
+
+
 class COOKER_OT_claim(bpy.types.Operator):
     bl_idname = "cooker.claim"
     bl_label = "Claim"
@@ -639,25 +650,42 @@ class COOKER_OT_fx(bpy.types.Operator):
 class COOKER_OT_show_camera(bpy.types.Operator):
     bl_idname = "cooker.show_camera"
     bl_label = "Look Through Shot Camera"
-    bl_description = "Place a camera for this unit from its shot card and look through it"
+    bl_description = "Stage this unit's blocking pose, lighting, and camera in the viewport and look through it"
     unit: StringProperty()
+    state_name: StringProperty(default="start")
 
     def execute(self, context):
-        data = unit_data(context.window_manager.cooker_shot, self.unit)
+        shot = context.window_manager.cooker_shot
+        data = unit_data(shot, self.unit)
         if not data or "camera" not in data:
             self.report({"ERROR"}, f"{self.unit} has no camera in its shot card")
             return {"CANCELLED"}
-        name = f"CK_{self.unit}"
-        cam = bpy.data.objects.get(name)
-        if cam is None:
-            cam = bpy.data.objects.new(name, bpy.data.cameras.new(name))
-            context.scene.collection.objects.link(cam)
-        load_hook().place_camera(data["camera"], cam)
+        hook = load_hook()
+        st_name = self.state_name or "start"
+        if hasattr(hook, "setup") and data.get("blocking"):
+            payload = dict(data)
+            payload.setdefault("shot", shot)
+            try:
+                cam = hook.setup(payload, st_name)
+            except KeyError as e:
+                cur = Path(bpy.data.filepath).name if bpy.data.filepath else "unsaved scene"
+                self.report({"WARNING"}, f"Open Set (.blend) first (current file is {cur}; missing {e})")
+                return {"CANCELLED"}
+        else:
+            name = f"CK_{self.unit}"
+            cam = bpy.data.objects.get(name)
+            if cam is None:
+                cam = bpy.data.objects.new(name, bpy.data.cameras.new(name))
+                context.scene.collection.objects.link(cam)
+            st = (data.get("blocking") or {}).get("states", {}).get(st_name, {})
+            hook.place_camera({**data["camera"], **(st.get("camera") or {})}, cam)
         cam["cooker_unit"] = self.unit
+        cam["cooker_state"] = st_name
         context.scene.camera = cam
         for area in context.screen.areas:
             if area.type == "VIEW_3D":
                 area.spaces.active.region_3d.view_perspective = "CAMERA"
+        self.report({"INFO"}, f"Staged {self.unit} ({st_name})")
         return {"FINISHED"}
 
 
@@ -686,10 +714,43 @@ class COOKER_OT_save_camera(bpy.types.Operator):
             self.report({"ERROR"}, "The scene has no camera")
             return {"CANCELLED"}
         shot = context.window_manager.cooker_shot
-        old = (unit_data(shot, self.unit) or {}).get("camera")
+        st_name = cam.get("cooker_state") or "start"
+        udata = unit_data(shot, self.unit) or {}
+        key = f"blocking.states.{st_name}.camera" if st_name != "start" else "camera"
+        old = ((udata.get("blocking") or {}).get("states") or {}).get(st_name, {}).get("camera") if st_name != "start" else udata.get("camera")
         context.view_layer.update()
         spec = load_hook().camera_spec(cam, old)
-        client.run(["shot", "set", self.unit, "camera", json.dumps(spec), "--expect", state["shot_cards"][shot]["hash"]])
+        client.run(["shot", "set", self.unit, key, json.dumps(spec), "--expect", state["shot_cards"][shot]["hash"]],
+                   lambda r: client.refresh_shot(shot), label=f"save camera ({st_name})")
+        self.report({"INFO"}, f"Saved {self.unit} {st_name} camera to shot card")
+        return {"FINISHED"}
+
+
+class COOKER_OT_save_pose(bpy.types.Operator):
+    bl_idname = "cooker.save_pose"
+    bl_label = "Save Pose to Shot"
+    bl_description = "Save the current viewport character pose directly into this unit's shot card via Cooker"
+    unit: StringProperty()
+
+    def execute(self, context):
+        shot = context.window_manager.cooker_shot
+        cam = context.scene.camera
+        st_name = (cam.get("cooker_state") if cam else None) or "start"
+        hook = load_hook()
+        if not hasattr(hook, "pose_spec"):
+            self.report({"WARNING"}, "Project blender hook does not define pose_spec()")
+            return {"CANCELLED"}
+        context.view_layer.update()
+        try:
+            spec = hook.pose_spec()
+        except KeyError as e:
+            cur = Path(bpy.data.filepath).name if bpy.data.filepath else "unsaved scene"
+            self.report({"WARNING"}, f"Open Set (.blend) first (current file is {cur}; missing {e})")
+            return {"CANCELLED"}
+        key = f"blocking.states.{st_name}.pose_raw"
+        client.run(["shot", "set", self.unit, key, json.dumps(spec), "--expect", state["shot_cards"][shot]["hash"]],
+                   lambda r: client.refresh_shot(shot), label=f"save pose ({st_name})")
+        self.report({"INFO"}, f"Saved {self.unit} {st_name} pose to shot card")
         return {"FINISHED"}
 
 
@@ -714,12 +775,13 @@ class COOKER_OT_open_file(bpy.types.Operator):
     claim: BoolProperty(default=True)
 
     def execute(self, context):
-        if not self.path or not state.get("root"):
-            self.report({"WARNING"}, "No file selected")
+        base = root()
+        if not self.path or base is None:
+            self.report({"WARNING"}, "No file selected" if not self.path else "No project root loaded")
             return {"CANCELLED"}
         p = Path(self.path)
         if not p.is_absolute():
-            p = Path(state["root"]) / p
+            p = Path(base) / p
         if not p.exists():
             self.report({"WARNING"}, f"File does not exist yet: {self.path}")
             return {"CANCELLED"}
@@ -914,6 +976,12 @@ def draw_shot(self, context):
     row.label(text="Autopilot " + ("on: agents may act" if s["autopilot"] else "off: agents only propose"),
               icon="AUTO" if s["autopilot"] else "PAUSE")
     row.operator("cooker.autopilot", text="Turn off" if s["autopilot"] else "Turn on").on = not s["autopilot"]
+    ar = bool(s.get("auto_reroll", True))
+    ar_max = int(s.get("auto_reroll_max", 2))
+    row = layout.row()
+    row.label(text="Auto-reroll " + (f"on: up to {ar_max} agent retries" if ar else "off: escalate holds"),
+              icon="FILE_REFRESH" if ar else "CANCEL")
+    row.operator("cooker.auto_reroll", text="Turn off" if ar else "Turn on").on = not ar
     if s.get("kind") == "song":
         layout.label(text="A song project: work in the Song panel", icon="SOUND")
         return
@@ -995,8 +1063,15 @@ def draw_board(self, context):
         box = layout.box()
         row = box.row(align=True)
         row.label(text=unit)
-        row.operator("cooker.show_camera", text="Look", icon="VIEW_CAMERA").unit = unit
+        udata = unit_data(shot, unit) or {}
+        states = list(((udata.get("blocking") or {}).get("states") or {}).keys()) or ["start"]
+        for st_name in states:
+            lbl = "Look" if len(states) == 1 else f"Look {st_name}"
+            op = row.operator("cooker.show_camera", text=lbl, icon="VIEW_CAMERA")
+            op.unit = unit
+            op.state_name = st_name
         row.operator("cooker.save_camera", text="Save camera", icon="FILE_TICK").unit = unit
+        row.operator("cooker.save_pose", text="Save pose", icon="ARMATURE_DATA").unit = unit
         grid = box.grid_flow(columns=2, even_columns=True)
         for b in media.get("board", []):
             if b["unit"] == unit:
@@ -1182,11 +1257,11 @@ class CookerPreferences(bpy.types.AddonPreferences):
         self.layout.prop(self, "ollama_model")
 
 
-OPERATORS = (COOKER_OT_refresh, COOKER_OT_clear_error, COOKER_OT_autopilot, COOKER_OT_claim, COOKER_OT_decide,
+OPERATORS = (COOKER_OT_refresh, COOKER_OT_clear_error, COOKER_OT_autopilot, COOKER_OT_auto_reroll, COOKER_OT_claim, COOKER_OT_decide,
              COOKER_OT_submit, COOKER_OT_checkpoint_info, COOKER_OT_select, COOKER_OT_view, COOKER_OT_review,
              COOKER_OT_select_strip, COOKER_OT_cancel, COOKER_OT_stop, COOKER_OT_job_log, COOKER_OT_edit_text,
              COOKER_OT_save_text, COOKER_OT_set_value, COOKER_OT_book, COOKER_OT_conform, COOKER_OT_show_camera,
-             COOKER_OT_save_camera, COOKER_OT_open_howto, COOKER_OT_fx,
+             COOKER_OT_save_camera, COOKER_OT_save_pose, COOKER_OT_open_howto, COOKER_OT_fx,
              COOKER_OT_open_file, COOKER_OT_workflow, COOKER_OT_resume)
 _panels = []
 _chat_panels = []

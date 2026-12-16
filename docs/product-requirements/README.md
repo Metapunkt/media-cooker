@@ -12,7 +12,7 @@ and executable tests in `tests/` instead of duplicating implementation details.
 | ID | Product flow | Status | Last reviewed |
 | --- | --- | --- | --- |
 | [PRD-STILL-AND-TAKE-PIPELINE](PRD-STILL-AND-TAKE-PIPELINE.md) | Fixed still & take generation pipeline with project metaprompts and recipes | Implementing | 2026-12-10 |
-| [PRD-PRE-PRESENT-REVIEW-GATE](PRD-PRE-PRESENT-REVIEW-GATE.md) | Fail-closed pre-present review gate and steering-agent vision handoff | Implementing | 2026-12-10 |
+| [PRD-PRE-PRESENT-REVIEW-GATE](PRD-PRE-PRESENT-REVIEW-GATE.md) | Fail-closed pre-present review gate and steering-agent vision handoff | Implementing | 2026-12-16 |
 | [PRD-AGENT-SKILLS-AND-GOVERNANCE](PRD-AGENT-SKILLS-AND-GOVERNANCE.md) | Composable agent skills and consistent ADR/PRD governance | Implementing | 2026-12-10 |
 
 ## Lifecycle & Rules

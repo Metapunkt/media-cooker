@@ -1,323 +1,429 @@
-"""`cooker mcp`: the kit as an MCP server (stdio), so any MCP client can drive it as the director can.
-
-The actor is COOKER_ACTOR (default agent:mcp). Gates, claims and autopilot are enforced in api.py, below every tool.
-"""
-import io
+"""MCP server on stdio so an agent in Claude Code, Cursor or Codex can steer a project without reading Python files."""
+import importlib
 import os
+from pathlib import Path
+import sys
 
 from . import api
 from .harness import route
 
-INSTRUCTIONS = """Media Cooker — The Generative Media Kit. A film is made shot by shot through checkpoints: C1 brief, C2 script
-and voice, C3 cast, then per unit C4 board, C5 stills, C6 go (prompt book), C7 takes, and C8 the cut.
-Start with status: it gives the single next action and why. Generation (block, stills, takes) is a job in one shared
-queue; submit returns at once, then follow it with job or events. Look at contact sheets with view.
-Approvals belong to the director: call approve only with the director's own words, verbatim, as the note. Your own
-remarks are verdict "note". If a tool says a shot is claimed or autopilot is off, stop and ask the director.
-Use where to list absolute paths when the director (or you) will open a still/take in Blender or ComfyUI.
-The reviewer is ON by default and fails closed (missing/errored vision or any defect holds the batch). After stills
-or takes, read COOKER REVIEW / COOKER HOLD / COOKER SHOW (or review present=true).
-If may_present is false (action hold), do not show the sheet — diagnose root cause (visual input/board vs route/params
-vs wording), apply one targeted fix, and verify on 1 seed via cooker stills/takes, or ask the director. Never
-paste-patch candidates outside Cooker. Even when may_present is true, inspect EVERY passing candidate at full resolution
-with view before showing anything to the director — automated checks are a floor, not your eyes. may_approve is always
-false; never self-approve. Run preflight before generating to inspect the exact staged images and open director flags.
-
-""" + route()
-
-SONG_INSTRUCTIONS = """Cooker — songs. A song goes through M1 brief (song:ID), then rounds of at most four takes: M2 go
-(song:ID/rNN) before rendering, M3 a verdict per take, and M4 the director's final pick. Start with status: it gives the
-single next action and why. Use the song tool; actions that use the GPU return a job, followed with job or events.
-Approvals and verdicts belong to the director: call approve only with their words, verbatim, as the note.
-
-"""
+_PKG_ROOT = Path(__file__).resolve().parent
+_RELOAD_ORDER = (
+    "media_cooker.guards",
+    "media_cooker.decisions",
+    "media_cooker.gates",
+    "media_cooker.proposals",
+    "media_cooker.preflight",
+    "media_cooker.review",
+    "media_cooker.adapters.still",
+    "media_cooker.adapters.takes",
+    "media_cooker.approval_web",
+    "media_cooker.api",
+)
+_MTIMES: dict[str, int] = {}
 
 
-def build(project_path=None):
-    import functools
+def _scan_pkg_mtimes() -> dict[str, int]:
+    out: dict[str, int] = {}
+    for p in _PKG_ROOT.rglob("*.py"):
+        if "__pycache__" in p.parts:
+            continue
+        try:
+            out[str(p)] = p.stat().st_mtime_ns
+        except OSError:
+            pass
+    return out
 
-    from mcp.server.mcpserver import Image, MCPServer
-    from mcp.server.mcpserver.exceptions import ToolError
 
-    from . import gates
-    from .runtime import ClaimError
-
-    p = api.project(project_path)
-    actor = os.environ.get("COOKER_ACTOR", "agent:mcp")
-    kind = p.config.get("kind", "film")
-    instructions = INSTRUCTIONS if kind == "film" else SONG_INSTRUCTIONS + route(kind)
-    server = MCPServer("media_cooker", title="Media Cooker — The Generative Media Kit", instructions=instructions)
-    reasons = ((gates.GateError, "blocked by a gate"), (ClaimError, "blocked by a claim or autopilot off: ask the director"),
-               (api.ConflictError, "the shot card changed: shot_get again"),
-               ((LookupError, ValueError, OSError, RuntimeError), "error"))
-
-    def tool(fn):
-        @functools.wraps(fn)
-        def guarded(*args, **kwargs):
+def hot_reload_if_stale() -> list[str]:
+    """Reload changed media_cooker submodules in-place so long-lived MCP workers pick up edits immediately."""
+    global api, _MTIMES
+    cur = _scan_pkg_mtimes()
+    if not _MTIMES:
+        _MTIMES = cur
+        return []
+    changed = {p for p, mt in cur.items() if _MTIMES.get(p) != mt}
+    if not changed:
+        return []
+    _MTIMES = cur
+    reloaded: list[str] = []
+    # Stop approval_web HTTP server cleanly only if approval_web.py itself changed.
+    aw_path = str(_PKG_ROOT / "approval_web.py")
+    if aw_path in changed and "media_cooker.approval_web" in sys.modules:
+        try:
+            sys.modules["media_cooker.approval_web"].stop_server()
+        except Exception:
+            pass
+    for mod_name in _RELOAD_ORDER:
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
             try:
-                return fn(*args, **kwargs)
-            except Exception as e:
-                why = next((r for t, r in reasons if isinstance(e, t)), None)
-                if why is None:
-                    raise
-                raise ToolError(f"{why}: {e}") from e
-        return server.tool()(guarded)
+                importlib.reload(mod)
+                reloaded.append(mod_name)
+            except Exception:
+                pass
+    if "media_cooker.api" in sys.modules:
+        api = sys.modules["media_cooker.api"]
+    return reloaded
 
-    @tool
-    def status(shot: str | None = None) -> dict:
-        """Checkpoint states per unit, claims, autopilot, active jobs, and the single next action with why."""
-        return api.status(p, shot)
 
-    @tool
-    def shot_get(shot: str) -> dict:
-        """A shot card (shot.yaml) as data, with the hash to pass to shot_set as expect."""
-        return api.shot_get(p, shot)
+def build_server(project_path=None):
+    try:
+        from mcp.server.mcpserver import Image, MCPServer as ServerCls
+    except ImportError:
+        try:
+            from mcp.server.fastmcp import FastMCP as ServerCls, Image
+        except ImportError as e:
+            raise SystemExit("The MCP server needs the 'mcp' package: pip install 'media-cooker[mcp]'") from e
+    from mcp.types import ToolAnnotations
 
-    @tool
-    def shot_set(unit: str, key: str, value: str, expect: str | None = None) -> dict:
-        """Set one value in a shot card. key is dotted relative to the unit (take.prompt, camera.lens_mm, take.seeds);
-        value is YAML text ("0.7", "[1, 2]", "a prompt"). Pass expect (hash from shot_get) to refuse if it changed."""
-        return api.shot_set(p, unit, key, value, actor, expect)
+    def _ro(title: str) -> ToolAnnotations:
+        return ToolAnnotations(
+            title=title,
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        )
 
-    @tool
-    def submit(kind: str, shot: str, seeds: str | None = None, sheet_only: bool = False) -> dict:
-        """Queue a job: kind is block (board frames), stills (start-frame candidates) or takes (video takes, after C6).
-        shot is a shot or unit id. seeds like "1,2,3,4". Returns the job; follow it with job or events."""
+    def _write_idem(title: str) -> ToolAnnotations:
+        return ToolAnnotations(
+            title=title,
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        )
+
+    def _write_append(title: str) -> ToolAnnotations:
+        return ToolAnnotations(
+            title=title,
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=False,
+        )
+
+    default_path = project_path or os.environ.get("COOKER_PROJECT")
+    _scan_pkg_mtimes()
+    hot_reload_if_stale()
+
+    def _proj(project: str | None = None):
+        hot_reload_if_stale()
+        return api.project(project or default_path)
+
+    def _safe(tool_name: str, fn, **ctx):
+        try:
+            return fn()
+        except (ValueError, LookupError, FileNotFoundError, OSError,
+                api.ClaimError, api.ConflictError, api.gates.GateError) as e:
+            out = {"status": "error", "tool": tool_name, "error": str(e)}
+            out.update({k: v for k, v in ctx.items() if v is not None})
+            return out
+
+    mcp = ServerCls("media-cooker", instructions=route())
+
+    @mcp.resource("cooker://skill")
+    def skill() -> str:
+        """How a film moves through Media Cooker: the checkpoints, the stops and the commands."""
+        return route(_proj().config.get("kind", "film"))
+
+    @mcp.tool(annotations=_ro("List Media Cooker skills"))
+    def skill_list() -> list[dict]:
+        """List all built-in Media Cooker procedural skills (film-pipeline, cooker-diagnose, cooker-retrospective, film-review, etc.)."""
+        return api.skills_list()
+
+    @mcp.tool(annotations=_ro("Read Media Cooker skill"))
+    def skill_get(name: str) -> dict:
+        """Read a built-in Media Cooker procedural skill by name without needing filesystem access to the Media Cooker repo."""
+        return api.skill_get(name)
+
+    @mcp.tool(annotations=_ro("Project status"))
+    def status(project: str | None = None) -> dict:
+        """Current state of the project: checkpoints, open proposals, retrospective_required, claims, running jobs and next move."""
+        return _safe("status", lambda: api.status(_proj(project)))
+
+    @mcp.tool(annotations=_ro("Read shot card"))
+    def shot_get(shot: str, project: str | None = None) -> dict:
+        """Read a shot's card, its units, their checkpoint states and any files already rendered."""
+        return _safe("shot_get", lambda: api.shot_get(_proj(project), shot), shot=shot)
+
+    @mcp.tool(annotations=_write_idem("Update shot card field"))
+    def shot_set(shot: str, key: str, value: object, expected_rev: str | None = None,
+                 by: str = "agent:mcp", project: str | None = None) -> dict:
+        """Set a shot-local field on a shot card (dotted keys like still.start work). Routine technical steering knobs (`still_cfg`, `still_steps`, `still_lightning`, `still_denoise`, `still_lora_strength`, `still_cast_ref`) are autonomously tunable; structural keys (`still_workflow`, `still_subject_pass`, `still_style`, `still_size`) require `propose(...)`."""
+        return _safe("shot_set", lambda: api.shot_set(_proj(project), shot, key, value, by=by, expect=expected_rev), shot=shot, key=key)
+
+    @mcp.tool(annotations=_ro("Shot media manifest"))
+    def media(shot: str, project: str | None = None) -> dict:
+        """Return a shot's media manifest: board previews, numbered still candidates, contact sheets, takes, aside/held files, and `look` guidance."""
+        return _safe("media", lambda: api.media(_proj(project), shot), shot=shot)
+
+    @mcp.tool(annotations=_ro("View shot media image"))
+    def view(shot: str, kind: str = "look", seed: int | None = None,
+             max_size: int = 1280, project: str | None = None):
+        """Return a shot's `look` image, `board`, `sheet`, or specific `still` (`seed=...`) as an inline Image for vision inspection."""
+        p = _proj(project)
+        info = api.media(p, shot)
+        rel = None
+        if kind == "look" and info.get("look"):
+            rel = info["look"]["path"]
+        elif kind == "board" and info.get("board"):
+            rel = info["board"][-1]["path"]
+        elif kind == "sheet":
+            rel = (info.get("sheets") or {}).get("stills") or (info.get("sheets") or {}).get("board")
+        elif kind == "still":
+            stills = info.get("stills") or []
+            if seed is not None:
+                hit = next((s for s in stills if s.get("seed") == int(seed)), None)
+                rel = hit["path"] if hit else None
+            elif stills:
+                rel = stills[-1]["path"]
+        if not rel:
+            raise LookupError(f"no {kind} image found for {shot} (seed={seed})")
+        data, _ = api.inspect_crop(p, rel, box=None, max_size=max_size)
+        return Image(data=data, format="jpeg")
+
+    @mcp.tool(annotations=_ro("Inspect 1:1 image crop"))
+    def inspect_crop(path: str, box: list[float] | None = None, compare_to: str | None = None,
+                     max_size: int = 1200, project: str | None = None):
+        """Return a 1:1 crop (or side-by-side comparison with `compare_to`) of any image inside the project (`box` is `[x0, y0, x1, y1]` in normalized 0..1 or pixel coords)."""
+        data, _ = api.inspect_crop(_proj(project), path, box=box, compare_to=compare_to, max_size=max_size)
+        return Image(data=data, format="jpeg")
+
+    @mcp.tool(annotations=_write_idem("Claim shot lock"))
+    def claim(shot: str, by: str = "agent:mcp", ttl: int = 1800, note: str = "", project: str | None = None) -> dict:
+        """Claim a shot before generating for it so another agent or the studio does not collide with you."""
+        _ = ttl
+        return _safe("claim", lambda: api.claim(_proj(project), shot, by=by, note=note or None), shot=shot)
+
+    @mcp.tool(annotations=_write_idem("Release shot lock"))
+    def release(shot: str, by: str = "agent:mcp", project: str | None = None) -> dict:
+        """Release a shot claim when finished."""
+        return _safe("release", lambda: api.release(_proj(project), shot, by=by), shot=shot)
+
+    @mcp.tool(annotations=_write_append("Submit render or conform job"))
+    def submit(kind: str, target: str = "", seeds: str = "", passes: str = "", force: bool = False,
+               wait_sec: float = 240.0, by: str = "agent:mcp", project: str | None = None) -> dict:
+        """Run a render or pipeline job (`block`, `stills`, `takes`, `conform`, or `song`). Blocks up to `wait_sec` seconds by default (returning final status, `outcome`, and `log_tail` in one call); pass `wait_sec=0` to return immediately. If blocked by a gate/stop rule, returns `status='blocked'` with a one-click `approval_url`."""
+        p = _proj(project)
         args = []
         if seeds:
             args += ["--seeds", seeds]
-        if sheet_only:
-            args.append("--sheet-only")
-        return api.submit(p, kind, shot, args, actor)
+        if passes:
+            args += ["--passes", passes]
+        if force:
+            args.append("--force")
+        try:
+            return api.submit(p, kind, target, args, by=by, wait_sec=wait_sec)
+        except api.gates.GateError as e:
+            msg = str(e)
+            checkpoint = {"stills": "C5", "takes": "C7", "block": "C4"}.get(kind, "C5")
+            for ck in ("C1", "C2", "C3", "C4", "C5", "C6", "C7"):
+                if f"{ck} " in msg:
+                    checkpoint = ck
+                    break
+            scope = "project" if checkpoint in ("C1", "C2") else (f"shot:{target}" if target else "project")
+            verdict = "approved" if checkpoint in ("C4", "C6") and "stale" in msg.lower() else "note"
+            req = api.request_approval(
+                p, checkpoint, scope,
+                verdict=verdict,
+                note=f"Unblock {kind} for {target or 'project'}",
+                summary=msg,
+            )
+            return {
+                "status": "blocked",
+                "error": msg,
+                "checkpoint": checkpoint,
+                "scope": scope,
+                "decision_id": req.get("decision_id"),
+                "approval_url": req["approval_url"],
+                "cli_command": req["cli_command"],
+            }
+        except (ValueError, LookupError, api.ClaimError) as e:
+            return {"status": "error", "error": str(e), "kind": kind, "target": target}
 
-    @tool
-    def jobs(all: bool = False) -> list:
-        """The job queue: active jobs, or every job with all."""
-        return api.jobs_list(p, active_only=not all)
+    @mcp.tool(annotations=_write_idem("Conform approved take to edit"))
+    def conform(shot: str, by: str = "agent:mcp", project: str | None = None) -> dict:
+        """Copy each C7-approved unit take for `shot` to its fixed edit path (`shots/<id>/edit/<unit>.mp4`) for the cut."""
+        try:
+            results = api.conform(_proj(project), shot, by=by)
+            return {"status": "done", "shot": shot, "results": results}
+        except (ValueError, LookupError, api.ClaimError) as e:
+            return {"status": "error", "error": str(e), "shot": shot}
 
-    @tool
-    def job(id: str, log_tail: int = 20) -> dict:
-        """One job, with the last lines of its log."""
-        j = api.job(p, id)
-        log = p.root / j["log"]
-        j["log_tail"] = log.read_text().splitlines()[-log_tail:] if log.is_file() else []
-        return j
+    @mcp.tool(annotations=_ro("Check render job status"))
+    def job(job_id: str, tail: int = 40, wait_sec: float = 0.0, project: str | None = None) -> dict:
+        """Check a background job (optionally waiting up to `wait_sec` seconds) and read its `outcome` + `log_tail`."""
+        return _safe("job", lambda: api.job(_proj(project), job_id, tail=tail, wait_sec=wait_sec), job_id=job_id)
 
-    @tool
-    def cancel(id: str) -> dict:
-        """Cancel a queued or running job."""
-        return api.cancel(p, id, actor)
+    @mcp.tool(annotations=_ro("List render jobs"))
+    def jobs(active_only: bool = False, project: str | None = None) -> list:
+        """List render jobs, newest first."""
+        return api.jobs_list(_proj(project), active_only=active_only)
 
-    @tool
-    def events(since: int = 0) -> list:
-        """Everything that happened after event number since: jobs, decisions, claims, edits, mode changes."""
-        return api.events(p, since)
+    @mcp.tool(annotations=_write_idem("Cancel running render job"))
+    def cancel(job_id: str, by: str = "agent:mcp", project: str | None = None) -> dict:
+        """Stop a running render job."""
+        return _safe("cancel", lambda: api.cancel(_proj(project), job_id, by=by), job_id=job_id)
 
-    @tool
-    def book(shot: str) -> dict:
-        """Write the prompt book for a shot (what C6 approves), with the GPU time it will cost."""
-        from . import book as book_mod
-        from .runtime import Runtime
-        units = api.units_for(p, shot)
-        Runtime(p).check(actor, "write prompt books", units[0].shot)
-        path = book_mod.write(p, units)
-        return {"book": p.rel(path), "text": path.read_text()}
+    @mcp.tool(annotations=_write_idem("Stop all running render jobs"))
+    def stop(reason: str = "agent emergency stop", by: str = "agent:mcp", project: str | None = None) -> dict:
+        """Emergency stop: cancel every running job and record the stop event."""
+        return _safe("stop", lambda: api.stop(_proj(project), by=by, reason=reason))
 
-    @tool
-    def approve(checkpoint: str, scope: str, note: str, files: list[str] | None = None,
-                verdict: str = "approved") -> dict:
-        """Record a decision. approved/rejected only with the director's words verbatim as note (recorded as
-        'director (via you)'); verdict note for your own remarks. scope: project, cast:NAME, scene:N or shot:ID.
-        C5 and C7 approvals list the approved files (paths relative to the project)."""
-        return api.approve(p, checkpoint, scope, note, files or [], verdict, actor)
+    @mcp.tool(annotations=_write_append("Log agent observation note"))
+    def note(checkpoint: str, scope: str, text: str, by: str = "agent:mcp", project: str | None = None) -> dict:
+        """Leave an agent observation on the decision log (`verdict='note'`). Agents cannot approve or reject checkpoints on their own authority."""
+        return _safe("note", lambda: api.approve(_proj(project), checkpoint, scope, text, verdict="note", by=by), checkpoint=checkpoint, scope=scope)
 
-    @tool
-    def log(n: int = 20) -> list:
-        """The latest decisions."""
-        return api.log(p, n)
-
-    @tool
-    def conform(shot: str) -> list:
-        """Copy each unit's approved take to its fixed edit path for the Blender cut."""
-        return api.conform(p, shot, actor)
-
-    @tool
-    def claim(shot: str, note: str | None = None) -> dict:
-        """Claim a shot so you drive it; refused if the director holds it. note: what you are doing by hand."""
-        return api.claim(p, shot, actor, note=note)
-
-    @tool
-    def release(shot: str) -> dict | None:
-        """Give a shot you claimed back."""
-        return api.release(p, shot, actor)
-
-    @tool
-    def where(target: str) -> dict:
-        """Paths to open for manual work on a shot, unit, still, or take (Blender, ComfyUI, files)."""
-        return api.where(p, target)
-
-    @tool
-    def media(shot: str) -> dict:
-        """Board frames, stills and takes for a shot, with approvals and polish/edit lineage."""
-        return api.media(p, shot)
-
-    @tool
-    def reviewer(state: str | None = None) -> dict:
-        """Show or set the objective reviewer (on|off). Default on. Director only to toggle on/off."""
-        on = None if state is None else state == "on"
-        api.reviewer(p, on, actor)
-        return api.reviewer_config(p)
-
-    @tool
-    def reviewer_config(
-        provider: str | None = None,
-        model: str | None = None,
-        url: str | None = None,
-        api_key_env: str | None = None,
-        think: bool | None = None,
-        agent_vision: bool | None = None,
-        agent_model: str | None = None,
-        api_provider: str | None = None,
-        api_model: str | None = None,
-        local_model: str | None = None,
-        reset: bool = False,
-    ) -> dict:
-        """Show or configure reviewer vision routing (auto | agent | ollama | openai | anthropic | gemini).
-        In auto mode, Cooker feeds images to the steering vision-capable agent when agent_vision=true,
-        falling back to api (openai/anthropic/gemini) then local (ollama), and failing closed if none."""
-        api_tier = {k: v for k, v in (("provider", api_provider), ("model", api_model)) if v is not None} or None
-        local_tier = ({"model": local_model} if local_model is not None else None)
-        return api.reviewer_config(
-            p, provider=provider, model=model, url=url, api_key_env=api_key_env, think=think,
-            agent_vision=agent_vision, agent_model=agent_model, api=api_tier, local=local_tier,
-            reset=reset, by=actor,
+    @mcp.tool(annotations=_write_idem("Generate director approval link"))
+    def request_approval(checkpoint: str, scope: str, verdict: str = "approved",
+                         files: list[str] | None = None, note: str = "", summary: str = "",
+                         project: str | None = None) -> dict:
+        """Generate a one-click localhost `approval_url` for a director checkpoint approval (`C4`/`C5`/`C6`/`C7`) or hold-streak reset (`verdict='note'`)."""
+        return _safe(
+            "request_approval",
+            lambda: api.request_approval(
+                _proj(project), checkpoint, scope,
+                verdict=verdict, files=files or (), note=note, summary=summary,
+            ),
+            checkpoint=checkpoint, scope=scope,
         )
 
-    @tool
-    def preflight(shot: str) -> dict:
-        """Pre-flight audit: exact Picture 1..3 stack, assembled prompt, structural risks, and open director flags."""
-        return api.preflight(p, shot)
-
-    @tool
-    def review(
-        shot: str,
-        present: bool = False,
-        vision: str = "auto",
-        provider: str | None = None,
-        model: str | None = None,
-        agent_vision: bool | None = None,
-        quarantine: bool = False,
-    ) -> dict:
-        """Check a shot against objectives / taste memory / fail-closed present gate. Never approves.
-        present=true runs provenance + heuristics + vision (fails closed if vision unavailable/errors).
-        If action is inspect_required, call review_inspect to view candidate images and review_verdict to submit."""
-        v = None if vision == "auto" else (vision == "on")
-        return api.review(
-            p, shot, present=bool(present), vision=v, provider=provider, model=model,
-            quarantine=quarantine, caller=actor, agent_vision=agent_vision,
+    @mcp.tool(annotations=_ro("Wait for director browser approval"))
+    def wait_approval(approval_id: str, wait_sec: float = 45.0, project: str | None = None) -> dict:
+        """Block up to `wait_sec` seconds until the director clicks Approve/Reject on `approval_id` (`dec-...` or `prop-...`), returning immediately with the resolution payload once clicked."""
+        return _safe(
+            "wait_approval",
+            lambda: api.wait_approval(_proj(project), approval_id, wait_sec=wait_sec),
+            approval_id=approval_id,
         )
 
-    @tool
-    def review_inspect(shot: str, max_size: int = 1400) -> list:
-        """Return pending steering-agent review requests PLUS native Image blocks (board, candidate, crops/strips)
-        so a vision-capable steering agent inspects them directly before calling review_verdict."""
-        import json as _json
-        from PIL import Image as PImage
-        rep_path = p.root / ".media-cooker" / "reviews" / f"{shot}.json"
-        rep = None
-        if rep_path.is_file():
-            try:
-                loaded = _json.loads(rep_path.read_text())
-                if isinstance(loaded, dict) and loaded.get("action") == "inspect_required":
-                    rep = loaded
-            except (OSError, _json.JSONDecodeError):
-                rep = None
-        if rep is None:
-            rep = api.review(p, shot, present=True, provider="agent", caller=actor, agent_vision=True)
-        reqs = rep.get("agent_review_requests") or []
-        out: list = [_json.dumps({
-            "shot": rep.get("shot"),
-            "stage": rep.get("stage"),
-            "action": rep.get("action"),
-            "agent_review_requests": reqs,
-            "instruction": "Inspect EVERY image below carefully, then submit structured verdicts via review_verdict.",
-        }, ensure_ascii=False, indent=2)]
-        seen_paths: set[str] = set()
-        for req in reqs:
-            for im_meta in req.get("images") or []:
-                abs_p = im_meta.get("abs_path")
-                if not abs_p or abs_p in seen_paths:
-                    continue
-                seen_paths.add(abs_p)
-                from pathlib import Path as _Path
-                fp = _Path(abs_p)
-                if fp.is_file():
-                    im = PImage.open(fp).convert("RGB")
-                    im.thumbnail((max_size, max_size))
-                    buf = io.BytesIO()
-                    im.save(buf, "JPEG", quality=90)
-                    out.append(f"[{im_meta.get('role')}] {im_meta.get('path')} (for {req.get('file')})")
-                    out.append(Image(data=buf.getvalue(), format="jpeg"))
-        return out
+    @mcp.tool(annotations=_write_append("Record verbatim director decision"))
+    def decide(checkpoint: str, scope: str, verdict: str, keep: str | None = None,
+               files: list[str] | None = None, text: str = "", note: str = "",
+               by: str = "agent:mcp", project: str | None = None) -> dict:
+        """Record verbatim director `approved` or `rejected` decision when autopilot is on (pass exact director words in `text`/`note` and approved file path(s) in `files` or `keep` for file checkpoints)."""
+        def _run():
+            p = _proj(project)
+            if not api.is_direct_director(by) and not api.autopilot(p):
+                raise api.ClaimError("decide requires autopilot to be on when forwarding a decision via MCP")
+            picked: list[str] = []
+            if keep:
+                picked.append(keep)
+            for f in (files or ()):
+                if f and f not in picked:
+                    picked.append(f)
+            body = text or note or verdict
+            return api.approve(p, checkpoint, scope, body, files=picked, verdict=verdict, by=by)
+        return _safe("decide", _run, checkpoint=checkpoint, scope=scope)
 
-    @tool
-    def review_verdict(shot: str, verdict: dict | list, model: str | None = None) -> dict:
-        """Submit structured steering-agent vision verdict(s) for a shot awaiting_agent_review,
-        validating all required booleans/notes/checks, quarantining failures, and rebuilding the sheet or holding."""
-        return api.review_verdict(p, shot, verdict, by=actor, model=model, finalize=True)
+    @mcp.tool(annotations=_ro("Preflight shot audit"))
+    def preflight(shot: str, project: str | None = None) -> dict:
+        """Pre-flight audit of a shot BEFORE spending GPU: resolved sampler/workflow, negative_prompt, prompt word count, Picture 1..N mapping, board-vs-ref exposure check, retrospective status, and open director flags."""
+        return _safe("preflight", lambda: api.preflight(_proj(project), shot), shot=shot)
 
-    @tool
-    def voice_pack(cast: str, out: str | None = None) -> dict:
-        """Pack casting/<cast>/voice refs into a reusable kit folder."""
-        return api.voice_pack(p, cast, out=out)
+    @mcp.tool(annotations=_write_append("Record baseline improvement proposal"))
+    def propose(kind: str, summary: str, target: str = "", shot: str | None = None,
+                evidence: list[str] | None = None, patch: dict | None = None,
+                by: str = "agent:mcp", project: str | None = None) -> dict:
+        """Record a baseline/harness improvement proposal (`recipe`, `metaprompt`, `skill`, `harness_primitive`, `canon`) for director review without mutating locked config mid-shot. Optionally include a structured `patch` (`shot_set`, `shot_sets`, `recipe`); returns a single-use localhost `approval_url` and `cli_command` to show the director."""
+        return _safe(
+            "propose",
+            lambda: api.propose(
+                _proj(project), kind, summary, target=target, shot=shot,
+                evidence=evidence, patch=patch, with_approval_url=True, by=by,
+            ),
+            kind=kind, shot=shot,
+        )
 
-    @tool
-    def song(action: str, song: str | None = None, options: dict | None = None) -> dict:
-        """A song action. action: new, check, doctor, transcribe, plan, round, tempo, render, retake, words, stems,
-        lift, archive, barmap, session. options by action: new {title}; plan {count}; round {change};
-        tempo {score, bpm}; render {take, score}; retake {take, source, bars: ["12-16"], seed};
-        words {take, source, line: ["N|lo-hi|text"], seed}; stems {file}; lift {file, db, presence};
-        barmap {offset}; session {daw: blender|lmms, render}. GPU actions return a job."""
-        from . import songs
-        opts = options or {}
-        unknown = set(opts) - set(songs.ACTIONS.get(action, (None, {}))[1])
-        if unknown:
-            raise ValueError(f"{action} takes no option {', '.join(sorted(unknown))}")
-        return api.song(p, action, song, actor, **opts)
+    @mcp.tool(annotations=_ro("List baseline proposals"))
+    def proposals(status: str | None = None, project: str | None = None) -> list[dict]:
+        """List proposals recorded in `.media-cooker/proposals.jsonl` (optionally filtered by `open`, `accepted`, `deferred`, or `rejected`)."""
+        return api.proposals(_proj(project), status=status)
 
-    @tool
-    def dataset(action: str, name: str, options: dict | None = None) -> dict:
-        """A LoRA dataset action. action: new {cast, trigger}, batch, sheet {batch: "b01"}, check, export {out}.
-        Screening is the director's: approve D1 dataset:NAME/bNN with their words, one file per image."""
-        from . import datasets
-        opts = options or {}
-        unknown = set(opts) - set(datasets.ACTIONS.get(action, ({}, ""))[0])
-        if unknown:
-            raise ValueError(f"{action} takes no option {', '.join(sorted(unknown))}")
-        return api.dataset(p, action, name, actor, **opts)
+    @mcp.tool(annotations=_write_idem("Run pre-present quality gate"))
+    def review(shot: str, present: bool = True, vision: bool | None = None,
+               provider: str | None = None, model: str | None = None,
+               quarantine: bool = False, agent_vision: bool | None = None,
+               project: str | None = None) -> dict:
+        """Run the pre-present quality gate on a shot's candidates (provenance, visual heuristics, taste memory, vision).
 
-    @tool
-    def fx(effect: str, unit: str, options: dict | None = None) -> dict:
-        """A beat effect for a music video. effect glow {take, region: frame|chest, mask, gain, threshold}: on the
-        unit's C7-approved take; the result needs its own C7 approval. effect warp {ref, start, frames, fps, mirror}:
-        reference footage retimed to the beat. The unit's card needs song_at."""
-        return api.fx(p, effect, unit, actor, **(options or {}))
+        When the steering agent itself is vision-capable (`agent_vision=True` or configured via `reviewer_config`),
+        inspect the returned `pending_agent_vision.items` via `review_inspect` / `inspect_crop` and submit verdicts with `review_verdict`.
+        """
+        return _safe(
+            "review",
+            lambda: api.review(_proj(project), shot, present=present, vision=vision,
+                               provider=provider, model=model, quarantine=quarantine,
+                               caller="agent:mcp", agent_vision=agent_vision),
+            shot=shot,
+        )
 
-    @tool
-    def view(path: str, max_size: int = 1600) -> Image:
-        """Look at an image in the project (contact sheet, board, still, frame), scaled to max_size."""
-        from PIL import Image as PImage
-        f = (p.root / path).resolve()
-        if p.root not in f.parents or not f.is_file():
-            raise FileNotFoundError(f"no image {path} in the project")
-        im = PImage.open(f).convert("RGB")
-        im.thumbnail((max_size, max_size))
-        buf = io.BytesIO()
-        im.save(buf, "JPEG", quality=88)
-        return Image(data=buf.getvalue(), format="jpeg")
+    @mcp.tool(annotations=_ro("Inspect pending QC candidates"))
+    def review_inspect(shot: str, project: str | None = None) -> dict:
+        """Return the compact vision-inspection packet (`items`, `candidates` metrics, `still_checks`, `open_director_notes`) for a shot awaiting `review_verdict`."""
+        return _safe("review_inspect", lambda: api.review_inspect(_proj(project), shot), shot=shot)
 
-    return server
+    @mcp.tool(annotations=_write_idem("Submit candidate QC verdicts"))
+    def review_verdict(shot: str, verdicts: list[dict], model: str = "agent-mcp-vision",
+                       by: str = "agent:mcp", finalize: bool = True, project: str | None = None) -> dict:
+        """Submit structured vision verdicts for pending candidates.
+
+        Supports both full pass/fail verdicts AND compact fail-closed holds:
+        `[{"file": "s105", "hold": true, "defects": ["camera angle drifted; tumbler missing"]}]`.
+        Passing candidates (`fit_to_show: true`) require every field in `review_inspect(shot).items[].required_schema`.
+        """
+        try:
+            return api.review_verdict(_proj(project), shot, verdicts, by=by, model=model, finalize=finalize)
+        except (ValueError, LookupError, FileNotFoundError) as e:
+            return {
+                "status": "error",
+                "error": str(e),
+                "shot": shot,
+                "hint": f"Call review_inspect(shot={shot!r}) and follow items[].required_schema (or use compact hold: {{'file': ..., 'hold': true, 'defects': ['...']}}).",
+            }
+
+    @mcp.tool(annotations=_write_idem("Read or toggle auto-reroll"))
+    def auto_reroll(
+        on: bool | None = None,
+        by: str = "agent:mcp",
+        project: str | None = None,
+    ) -> dict:
+        """Read (or director-only toggle) autonomous agent re-rolls (max 2) on review holds for boards, stills, and takes."""
+        return _safe("auto_reroll", lambda: {"auto_reroll": api.auto_reroll(_proj(project), on, by=by)})
+
+    @mcp.tool(annotations=_write_idem("Read or configure vision reviewer"))
+    def reviewer_config(provider: str | None = None, model: str | None = None,
+                        url: str | None = None, api_key_env: str | None = None,
+                        think: bool | None = None, timeout: int | None = None,
+                        agent_vision: bool | None = None, agent_model: str | None = None,
+                        reset: bool = False, by: str = "agent:mcp", project: str | None = None) -> dict:
+        """Read or switch the vision reviewer backend (ollama, anthropic, openai, openai_compatible, auto, or agent_vision)."""
+        return _safe(
+            "reviewer_config",
+            lambda: api.reviewer_config(_proj(project), provider=provider, model=model, url=url,
+                                        api_key_env=api_key_env, think=think, timeout=timeout,
+                                        agent_vision=agent_vision, agent_model=agent_model,
+                                        reset=reset, by=by),
+        )
+
+    @mcp.tool(annotations=_ro("List recent project events"))
+    def events(since: int = 0, limit: int = 100, project: str | None = None) -> list[dict]:
+        """Recent activity across all actors: renders, approvals, card edits, proposals, claims."""
+        return api.events(_proj(project), since=since, limit=limit)
+
+    @mcp.tool(annotations=_write_idem("Read or update song card"))
+    def song(action: str = "status", track: str | None = None, by: str = "agent:mcp", project: str | None = None) -> dict:
+        """Run a song card read/action (`status`, `show`, etc.) for song or music_video projects."""
+        return _safe("song", lambda: api.song(_proj(project), action, track, by=by), action=action)
+
+    return mcp
 
 
-def run(project_path=None):
-    build(project_path).run("stdio")
+def serve(project_path=None):
+    build_server(project_path).run()
+
+
+run = serve

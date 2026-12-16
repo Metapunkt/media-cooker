@@ -4,11 +4,12 @@ Use this playbook EVERY TIME you inspect a generated still (`C5`), a steering-ag
 
 ## Mandatory Inspection Sequence
 
-1. **Open EVERY image in the packet at full resolution:**
-   - `board` (approved C4 blocking render)
+1. **Open EVERY image in the packet at full resolution (plus 1:1 zoomed crops via `inspect_crop`):**
+   - `board` (approved C4 blocking render — use MCP `view` or `inspect_crop`)
    - `candidate` (full-resolution still — never judge solely from a contact sheet thumbnail)
    - `subject_compare` (1:1 side-by-side strip: `LOCKED CAST REF` | `3D BOARD PROXY` | `CANDIDATE`) when present
    - `preserve_crop` (zoomed board vs candidate crop around any `still_preserve` matte) when present
+   - `inspect_crop(path, box=[x0, y0, x1, y1], compare_to=...)` for 1:1 inspection of hands, wrists, held props, collars, hems, or background figures — **never** write ad-hoc `/tmp/` PIL scripts
    - `take_strip` (`0% | 25% | 50% | 75% | 100%`) + `take_start` for C7 takes
 
 2. **Sweep the ENTIRE candidate systematically — top to bottom, foreground to background:**
@@ -25,5 +26,5 @@ Use this playbook EVERY TIME you inspect a generated still (`C5`), a steering-ag
 ## Non-Negotiable Honesty Rules
 
 - **Never gloss over a defect because another area improved.** A great collar or realistic hair does NOT excuse mangled hands, distorted hips, a visible inpaint seam, or broken perspective.
-- **State literal observations before booleans.** If you spot ANY visible defect a director would reject, list it in `defects`, set the affected boolean(s) and `fit_to_show` to `false`, and let Cooker quarantine the candidate honestly.
+- **State literal observations before booleans.** If you spot ANY visible defect a director would reject, list it in `defects`, set `fit_to_show` to `false`, and quarantine the candidate honestly (for failed candidates, use the compact fail-closed hold `{"file": "s105", "hold": true, "defects": ["..."]}` or `cooker review <shot> --hold s105 --defect "..."`; passing candidates always require the full literal verdict schema).
 - **Never present a held or defected candidate** hoping the director will overlook it.

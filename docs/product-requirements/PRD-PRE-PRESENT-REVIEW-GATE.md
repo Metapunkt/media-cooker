@@ -4,7 +4,7 @@ title: Fail-Closed Pre-Present Review Gate & Declarative Project Rubrics
 status: implementing
 version: "1.0"
 owner: director
-last_reviewed: 2026-12-10
+last_reviewed: 2026-12-16
 primary_users: [director, driver_agent, reviewer_agent]
 supersedes: null
 ---
@@ -67,28 +67,31 @@ self-approving on the director's behalf.
 - **REQ-REV-001:** Reviewer defaults ON (`director`-only toggle to disable) and fails closed on missing/errored vision or any defect string.
 - **REQ-REV-002:** `may_approve` is always `false`; only direct director calls may record checkpoint approvals (`runtime.py`).
 - **REQ-REV-003:** `auto` vision routing follows `steering agent -> API -> local Ollama -> hold`; steering-agent mode returns `inspect_required` (exit 6) with exact image paths and required verdict schema.
-- **REQ-REV-004:** Steering-agent verdicts require SHA-256 match, literal observation notes (`>=10` chars), split `character_likeness_ok` and `costume_match_ok` when a cast ref exists, and every `still_checks` answer.
+- **REQ-REV-004:** Passing steering-agent verdicts (`fit_to_show: true`) strictly require SHA-256 match, literal observation notes (`>=10` chars), split `character_likeness_ok` and `costume_match_ok` when a cast ref exists, and every `still_checks` answer; failing candidates additionally support compact fail-closed hold verdicts (`{"file": "s105", "hold": true, "defects": [...]}` / `cooker review <shot> --hold`) without requiring verbose JSON files.
 - **REQ-REV-005:** Deterministic checks catch thin 3D proxy paint-overs (`subject_mad`), tampered/untracked files (provenance SHA-256), and bad preserve seams, generating 1:1 `subject_compare` and zoomed `preserve_crop` strips automatically.
 - **REQ-REV-006:** Project-specific taste-theme rules, vision rubric addenda, preserve matte hex color, and metric threshold overrides load from `<project>/metaprompts/review.yaml` (or `project.yaml` `review:`), with zero project keywords hardcoded in `review.py`.
 - **REQ-REV-007:** Failing candidates quarantine to `_failed_gate/`; held runs enforce a 1-seed probe on the next run and halt after 2 consecutive holds without a director note.
 - **REQ-REV-008:** C7 takes run the same fail-closed gate across all 5 extracted strip frames (`0%..100%`).
+- **REQ-REV-009:** `api.inspect_crop` (and MCP `inspect_crop` / `view`) provides built-in 1:1 crop and side-by-side `compare_to` inspection strictly confined inside `project.root` (eliminating ad-hoc `/tmp/` PIL scripts), while `review.py` promotes only active open director notes into `objectives` so `.media-cooker/reviews/<shot>.json` stays compact.
+- **REQ-REV-010:** `_taste_themes()` scopes shot-specific structural gates (`back`, `plate`, and project-declared themes) strictly to the target shot's card and shot-scoped decisions so sibling shots in the same act never cause false-positive holds (`ADR 0010`).
+- **REQ-REV-011:** Director-togglable `auto_reroll` (`state.json`, CLI `auto-reroll on|off`, Blender Studio Shot panel toggle, MCP `auto_reroll`) allows steering agents up to 2 autonomous targeted re-rolls (`AUTO_REROLL_MAX = 2`) on review holds across boards (`C4`), stills (`C5`), and takes (`C7`), surfacing `auto_reroll` budget metadata on review reports and presenting the failure to the director only after both re-rolls fail (or immediately when toggled off) (`ADR 0011`).
 
 ## Acceptance
 
 - Automated:
-  - `tests/test_architecture_invariants.py` (`REQ-REV-006`)
+  - `tests/test_architecture_invariants.py` (`REQ-REV-004`, `REQ-REV-006`, `REQ-REV-009`)
   - `tests/test_harness_overhaul.py` (`REQ-REV-001`..`008`)
   - `tests/test_hardening.py`, `tests/test_agency.py`
 - Manual: Steering-agent full-res + zoomed anatomy QC (`skills/cooker-visual-qc/SKILL.md`) and director review.
 
 ## Constraints and dependencies
 
-- ADRs: [0002](../architectural-decisions/0002-project-agnostic-pipeline-and-explicit-opt-in.md), [0004](../architectural-decisions/0004-fail-closed-reviewer-and-declarative-checks.md)
+- ADRs: [0002](../architectural-decisions/0002-project-agnostic-pipeline-and-explicit-opt-in.md), [0004](../architectural-decisions/0004-fail-closed-reviewer-and-declarative-checks.md), [0006](../architectural-decisions/0006-standalone-core-peer-interfaces-and-deterministic-baseline.md)
 - Normative design: `DESIGN.md`, `skills/film-review/SKILL.md`
 
 ## Evidence map
 
 - User workflow: `skills/film-review/SKILL.md`, `skills/cooker-visual-qc/SKILL.md`
-- Normative contract: `media_cooker/review.py`, `media_cooker/vision.py`, `media_cooker/metaprompts.py`
-- Architectural decisions: `ADR 0002`, `ADR 0004`
+- Normative contract: `media_cooker/review.py`, `media_cooker/vision.py`, `media_cooker/metaprompts.py`, `media_cooker/api.py`
+- Architectural decisions: `ADR 0002`, `ADR 0004`, `ADR 0006`
 - Executable tests: `tests/test_harness_overhaul.py`, `tests/test_architecture_invariants.py`, `tests/test_hardening.py`

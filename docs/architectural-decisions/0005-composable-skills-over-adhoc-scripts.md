@@ -38,6 +38,7 @@ Maintain focused, composable, strictly project-agnostic skills in `media_cooker/
 | `cooker-visual-qc` | Mandatory full-res + zoomed forensic visual audit protocol (whole-body silhouette, hands/wrists/fingers, arms/legs/hips, lighting/seams, props, cast likeness, costume match) so partial wins never mask mangled anatomy |
 | `cooker-diagnose` | Root-cause triage tree (*3D blocking geometry vs reference stack vs recipe/params vs prompt*) enforcing source fixes over endless mask/prompt patching |
 | `cooker-project-authoring` | How to configure project metaprompts (`metaprompts/*.yaml`), versioned recipes (`recipes/*.json`), and declarative review rubrics without touching `media_cooker` code |
+| `cooker-retrospective` | Two-check anti-scripting and underperforming-skill/recipe escalation protocol (`propose` -> inform director before baseline changes; see ADR 0006) |
 | `record-decision` | Mandatory ADR + PRD + evidence-map + regression-test sync checklist for any architectural or contract change |
 
 Whenever a recurring operational failure appears during production:

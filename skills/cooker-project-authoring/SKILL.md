@@ -81,6 +81,16 @@ vision_rubric_notes:
   - "Domain-specific canon rule passed into both automated vision QC and agent inspection packets."
 ```
 
-## Verify Before Generating
+## Deterministic Baseline & Verification (`C1` Lock — ADR 0006)
 
-Always run `cooker check <shot>` after editing `metaprompts/` or `shot.yaml` to verify the resolved recipe, staged images, crops, preserve color, and assembled prompt before queuing GPU work.
+- `project.yaml`, `<project>/metaprompts/*.yaml`, and `<project>/recipes/*.json` form the project's **Ring-1 baseline**, automatically SHA-256 fingerprinted (`decisions.baseline`) when `C1` (`scope: project`) is approved.
+- **Never** edit `metaprompts/` or `recipes/` mid-shot to chase a single failing seed — unapproved edits flip `C1` to `changed` and block downstream gates. During shot production, submit a proposal via `propose(kind="recipe"|"metaprompt", ...)` (`skills/cooker-retrospective/SKILL.md`) and wait for explicit director approval before authoring baseline changes and re-approving `C1`.
+- Always run `cooker check <shot>` (`preflight`) after authoring a director-approved `metaprompts/` or `shot.yaml` update to verify the resolved recipe, sampler parameters, `prompt_words`, staged images, `exposure_check`, and assembled prompt before queuing GPU work.
+
+## 3D Blocking Proxy-to-Canon Fidelity (`C4` Gate — ADR 0010)
+
+3D Blender proxies do **not** need photorealistic materials or skin, **but their geometric proximity to canonical features strongly governs downstream `C5` convergence**:
+
+- **Hairline & head contour:** Match the canonical hair volume and forehead hairline cleanly; avoid projecting shelves/visors that bias diffusion models into inventing bangs or wrong hairstyles.
+- **Garment silhouette & details:** Match collar/neckline cut, placket length & button count, pocket side/placement, sleeve length, and natural fabric drape (avoid shrinkwrapped meshes or uncapped collar slits).
+- **Facing angle & prop geometry:** Block the exact camera-relative turn and canonical prop silhouette before locking `C4`. Fixing a 5-minute proxy geometry mismatch upfront prevents 10+ wasted seeds downstream.

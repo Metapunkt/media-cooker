@@ -18,6 +18,12 @@ never silently rewrite history.
 | [0003](0003-project-metaprompting-and-versioned-recipes.md) | Project-owned metaprompting and versioned workflow recipes | Accepted | 2026-12-10 |
 | [0004](0004-fail-closed-reviewer-and-declarative-checks.md) | Fail-closed pre-present reviewer, agent handoff, and declarative checks | Accepted | 2026-12-10 |
 | [0005](0005-composable-skills-over-adhoc-scripts.md) | Composable procedural skills over ad-hoc per-task scripts | Accepted | 2026-12-10 |
+| [0006](0006-standalone-core-peer-interfaces-and-deterministic-baseline.md) | Standalone core, peer interfaces, and deterministic baseline with proposal-gated evolution | Accepted | 2026-12-10 |
+| [0007](0007-blackbox-mcp-reliability-and-two-stage-safety.md) | Black-box MCP reliability, anti-bypass gate enforcement, and clean-plate Stage-2 safety | Accepted | 2026-12-11 |
+| [0008](0008-recipe-owned-stages-candidate-refinement-and-web-proposal-approval.md) | Recipe-owned pipeline stages, candidate refinement, and IDE-agnostic proposal approval | Accepted | 2026-12-12 |
+| [0009](0009-autonomous-steering-checkpoint-web-approvals-and-void-recovery.md) | Autonomous technical steering, one-click checkpoint web approvals, and auto-void recovery | Accepted | 2026-12-12 |
+| [0010](0010-decoupled-identity-costume-face-detail-guard-and-scoped-taste.md) | Decoupled identity/costume slots, opt-in guarded face detail, and shot-scoped taste themes | Accepted | 2026-12-15 |
+| [0011](0011-togglable-autonomous-auto-reroll.md) | Togglable autonomous auto-reroll (max 2 retries before director escalation) | Accepted | 2026-12-16 |
 
 ## Historical lineage
 

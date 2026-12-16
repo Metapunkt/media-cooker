@@ -37,6 +37,20 @@ def actor_default():
     return "director" if sys.stdin.isatty() else "agent:cli"
 
 
+def is_agent_shell_env() -> bool:
+    """True when CLI runs inside an agent subprocess (COOKER_ACTOR=agent:* or non-TTY IDE agent environment)."""
+    if os.environ.get("COOKER_DIRECTOR_OVERRIDE"):
+        return False
+    actor_env = os.environ.get("COOKER_ACTOR", "").strip().lower()
+    if actor_env.startswith("director"):
+        return False
+    if actor_env.startswith("agent"):
+        return True
+    if any(os.environ.get(k) for k in ("CURSOR_AGENT", "CLAUDECODE", "CODEX_SANDBOX")):
+        return not sys.stdin.isatty()
+    return False
+
+
 class Runtime:
     def __init__(self, project):
         self.project = project
@@ -99,6 +113,21 @@ class Runtime:
             state["autopilot"] = bool(on)
             self.write("state.json", state)
         self.emit("autopilot", by, on=bool(on))
+        return bool(on)
+
+    # auto-reroll (allow steering agent up to 2 autonomous re-rolls on review holds; director-only toggle)
+
+    def auto_reroll(self):
+        return bool(self.read("state.json", {}).get("auto_reroll", True))
+
+    def set_auto_reroll(self, on, by):
+        if not is_director(by):
+            raise ClaimError("only the director turns auto-reroll on or off")
+        with self.lock():
+            state = self.read("state.json", {})
+            state["auto_reroll"] = bool(on)
+            self.write("state.json", state)
+        self.emit("auto_reroll", by, on=bool(on))
         return bool(on)
 
     # reviewer (independent objective checks; default on — director may toggle off)

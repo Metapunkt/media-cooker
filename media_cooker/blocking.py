@@ -3,10 +3,12 @@ import datetime
 import json
 import shutil
 import subprocess
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 import tempfile
 from pathlib import Path
 
-from . import gates
+from . import gates, guards
 
 RUNNER = Path(__file__).resolve().parents[1] / "blender" / "board.py"
 BOARD_PASSES = {"preview", "grey"}
@@ -77,6 +79,119 @@ def _guard_approved(project, units, passes, force=False):
             )
 
 
+
+def _linux_pdeathsig():
+    """Ensure the Linux kernel sends SIGTERM to headless Blender if the parent job runner dies (even SIGKILL)."""
+    import ctypes
+    import signal
+    try:
+        ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG = 1
+    except Exception:
+        pass
+
+
+def _win32_bind_kill_on_close(proc):
+    """Attach a Windows child process to a Job Object with KILL_ON_JOB_CLOSE so killing the runner kills Blender."""
+    import ctypes
+    from ctypes import wintypes
+    try:
+        k32 = ctypes.windll.kernel32
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in (
+                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+            )]
+        class _BASIC(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+        class _EXT(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BASIC),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+        info = _EXT()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+        k32.AssignProcessToJobObject(job, int(proc._handle))
+        return job
+    except Exception:
+        return None
+
+
+def _run_blender(cmd):
+    """Run headless Blender so killing or signalling this runner always terminates the Blender child."""
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        return subprocess.run(cmd, capture_output=True, text=True)
+    import signal
+    import sys
+    kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+    if sys.platform.startswith("linux"):
+        kwargs["preexec_fn"] = _linux_pdeathsig
+    proc = subprocess.Popen(cmd, **kwargs)
+    win_job = _win32_bind_kill_on_close(proc) if sys.platform == "win32" else None
+    prev_handlers = {}
+
+    def _terminate_child(signum, _frame):
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        raise SystemExit(128 + signum)
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _terminate_child)
+            except (ValueError, OSError):
+                pass
+    try:
+        stdout, stderr = proc.communicate()
+    finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if win_job:
+            try:
+                import ctypes
+                ctypes.windll.kernel32.CloseHandle(win_job)
+            except Exception:
+                pass
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 def render(project, units, passes=("grey", "preview", "matte", "plate"), force=False):
     cfg = project.config.get("blender", {})
     if not cfg.get("binary") or not cfg.get("hook"):
@@ -88,6 +203,7 @@ def render(project, units, passes=("grey", "preview", "matte", "plate"), force=F
             raise ValueError(f"{u.id} has no camera in shot.yaml")
         by_shot.setdefault(u.shot, []).append(u)
     _guard_approved(project, units, passes, force=force)
+    guards.rounds(project, units, "block")
     _archive_existing(units, passes)
     outputs = []
     for group in by_shot.values():
@@ -98,8 +214,10 @@ def render(project, units, passes=("grey", "preview", "matte", "plate"), force=F
             json.dump(m, f)
         cmd = [cfg["binary"], "-b", "--factory-startup", str(project.root / project.config["set"]), "-P", str(RUNNER),
                "--", "--manifest", f.name]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        Path(f.name).unlink(missing_ok=True)
+        try:
+            proc = _run_blender(cmd)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
         made = [line.split(" ", 2)[2] for line in proc.stdout.splitlines() if line.startswith("COOKER RENDERED ")]
         if proc.returncode or len(made) != sum(len(u["states"]) for u in m["units"]) * len(passes):
             tail = "\n".join((proc.stdout + proc.stderr).splitlines()[-30:])

@@ -405,15 +405,15 @@ class HarnessOverhaul(unittest.TestCase):
         self.assertEqual(by_name["2.01_start_s2.png"]["status"], "fail")
         self.assertTrue(any("untracked candidate" in i for i in by_name["2.01_start_s2.png"]["issues"]))
 
-    # 7. Two consecutive holds stop rule
+    # 7. Consecutive holds stop rule (HOLD_STREAK_LIMIT)
     def test_two_consecutive_holds_block_until_director_speaks(self):
         u = next(x for x in shots.load(self.p) if x.id == "2.01")
-        guards.record_run(self.p, [u], "stills", held=True)
-        guards.record_run(self.p, [u], "stills", held=True)
+        for _ in range(guards.HOLD_STREAK_LIMIT):
+            guards.record_run(self.p, [u], "stills", held=True)
         card = u.folder / "shot.yaml"
         card.write_text(card.read_text() + "# tweaked again\n")
         u = next(x for x in shots.load(self.p) if x.id == "2.01")
-        with self.assertRaisesRegex(gates.GateError, "2 consecutive HELD"):
+        with self.assertRaisesRegex(gates.GateError, f"{guards.HOLD_STREAK_LIMIT} consecutive HELD"):
             guards.rounds(self.p, [u], "stills", [9])
         # Direct director note unlocks it, and a subsequent single hold resets streak to 1 (not 3)
         time.sleep(1.1)

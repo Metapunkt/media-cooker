@@ -4,6 +4,8 @@ be 8n+1.
 """
 from PIL import Image
 
+from ..recipes import clip_loader_node, unet_loader_node
+
 MODELS = {
     "unet": "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
     "text": "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
@@ -40,8 +42,8 @@ def graph(image, prompt, negative, seed, prefix, frames, fps=24, size=SIZE, stre
     m = {**MODELS, **(models or {})}
     w, h = size
     g = {
-        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": m["unet"], "weight_dtype": "default"}},
-        "2": {"class_type": "CLIPLoader", "inputs": {"clip_name": m["text"], "type": "ltxv", "device": "default"}},
+        "1": unet_loader_node(m["unet"]),
+        "2": clip_loader_node(m["text"], "ltxv"),
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": m["vae"]}},
         "4": {"class_type": "VAELoader", "inputs": {"vae_name": m["audio_vae"]}},
         "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},

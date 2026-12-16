@@ -64,6 +64,7 @@ Cooker enforces it, where. Everything else is a working rule for whoever drives 
   is followed only at full strength. (Àtàndá shoe fixes.)
 - **Paste back only what changed.** `inpaint.run(..., tight=True)`. (Shoe fixes.)
 - **Read the image's size before setting any coordinates.** `inpaint.check_boxes`. (Shoe fixes.)
+- **Unmasked `denoise=1.0` on multi-element cast + secondary-figure shots trades room flatness for camera/identity drift.** Low guidance hugs flat 3D lighting; high guidance shifts camera framing toward cross-angle `still_refs` and leaks cast identity onto background mannequins. Separate room resurfacing from ID-masked subject repaint via a declared project recipe (`still_recipe`), as `finish.py` + `repaint.py` did. (`preflight` multi-element & exposure warnings; Seam Allowance 2.01.)
 
 ## Datasets
 
@@ -93,10 +94,11 @@ Cooker enforces it, where. Everything else is a working rule for whoever drives 
 - **`cooker where <shot|file>`** lists absolute paths for manual work in Blender, ComfyUI or a file manager.
 - **`cooker claim <shot> --note "…"`** means the director has the reins; agents must not change that shot.
 - **`cooker autopilot off`** — agents may read and propose only.
-- **`cooker reviewer on|off`** (default **off**) — when on, after stills/takes Cooker writes `.media-cooker/reviews/<shot>.json`
-  and prints `COOKER REVIEW` with `may_present` / `fix_hint` (ADR-025). Agents run `cooker review <shot> --present`
+- **`cooker reviewer on|off`** (default **on**, director-only to toggle) — after stills/takes Cooker writes `.media-cooker/reviews/<shot>.json`
+  and prints `COOKER REVIEW` with `may_present` / `fix_hint` (ADR 0004). Agents run `cooker review <shot> --present`
   before showing a sheet; if `may_present` is false, do not present — one diagnosed card change + re-queue (stop rules),
   or ask the director. The reviewer **never** records approved/rejected. Skill: `skills/film-review/`.
+- **Baseline stability beats mid-shot improvisation.** `C1` hashes `project.yaml`, `metaprompts/*.yaml`, and `recipes/*.json` (`decisions.baseline`), and `shot_set` refuses non-director sampler/workflow overrides (`ADR 0006`). When repeated scripting or `retrospective_required` (`>=2` holds) appears, record `cooker propose` and inform the director instead of mutating the baseline mid-shot. Skill: `skills/cooker-retrospective/`.
 
 ## Not built yet (each needs a download the director has not approved)
 

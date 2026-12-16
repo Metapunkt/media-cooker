@@ -3,7 +3,7 @@ with the face's likeness on the last frame where a face is visible (identity dri
 import subprocess
 import time
 
-from . import faces, gates, guards, identity, sheets
+from . import faces, gates, guards, identity, recipes, sheets
 from .adapters import i2v, preserve, talk
 from .comfy import Comfy
 
@@ -55,9 +55,10 @@ def run(project, units, only_seeds=None):
             for seed in only_seeds or t.get("seeds", [1, 2, 3]):
                 t0 = time.time()
                 try:
+                    talk_models = recipes.resolve_models(project, "talk", talk.MODELS)
                     video = talk.take(comfy, project.root / t["start"], audio, prompt, neg, seed, f"cooker/{u.id}",
                                       out_dir / f"{u.id}_{t.get('name', 's')}{seed}.mp4", fps,
-                                      audio_scale=t.get("audio_scale", 1.0),
+                                      audio_scale=t.get("audio_scale", 1.0), models=talk_models,
                                       mux_audio=project.root / t["mux_audio"] if t.get("mux_audio") else None)
                 except RuntimeError as e:      # one bad window costs one seed, not the run
                     print(f"COOKER FAILED {e}", flush=True)
@@ -105,12 +106,13 @@ def run(project, units, only_seeds=None):
                 g, out_node = custom_loaded
                 video = comfy.fetch(comfy.run(g), out_dir / f"{u.id}_{t.get('name', 's')}{seed}.mp4", node=out_node)
             else:
+                i2v_models = recipes.resolve_models(project, "i2v", i2v.MODELS)
                 if guides:
                     g = i2v.guided_graph(image, guides, prompt, neg, seed, f"cooker/{u.id}", frames, fps,
-                                         strength=t.get("strength", 0.7), loras=loras)
+                                         strength=t.get("strength", 0.7), models=i2v_models, loras=loras)
                 else:
                     g = i2v.graph(image, prompt, neg, seed, f"cooker/{u.id}", frames, fps,
-                                  strength=t.get("strength", 0.7), loras=loras)
+                                  strength=t.get("strength", 0.7), models=i2v_models, loras=loras)
                 video = comfy.fetch(comfy.run(g), out_dir / f"{u.id}_{t.get('name', 's')}{seed}.mp4", node="33")
             if t.get("audio"):
                 talk.mux(video, project.root / t["audio"], frames, fps, video)

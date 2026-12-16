@@ -17,7 +17,7 @@ from ..comfy import Comfy
 
 NODES = ("YuE2Options", "YuE2PlanBatch", "YuE2SelectPlan", "YuE2RenderPlan", "YuE2EditTrack", "YuE2VocalsOnly",
          "YuE2Transcribe", "LoadAudio", "SaveAudio", "PreviewAny")
-MIN_COMFY = (0, 36)
+MIN_COMFY = (0, 36)  # YuE2 song_key() relies on ComfyUI 0.36+ AudioSaveHelper 16-bit FLAC round-trip
 TIMEOUT = 3600
 
 

@@ -21,6 +21,33 @@ DEFAULT_MODELS: dict[str, str] = {
 }
 
 
+
+def resolve_models(project, section: str, defaults: dict[str, str], override: dict | None = None) -> dict[str, str]:
+    """Merge default adapter models with project.yaml `models.<section>` and any explicit override."""
+    out = dict(defaults or {})
+    if project is not None:
+        cfg_models = (project.config.get("models") or {}).get(section)
+        if isinstance(cfg_models, dict):
+            out.update({k: v for k, v in cfg_models.items() if v})
+    if isinstance(override, dict):
+        out.update({k: v for k, v in override.items() if v})
+    return out
+
+
+def unet_loader_node(unet_name: str) -> dict:
+    """Select `UnetLoaderGGUF` for `.gguf` weights, otherwise standard `UNETLoader`."""
+    if str(unet_name).lower().endswith(".gguf"):
+        return {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": unet_name}}
+    return {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}}
+
+
+def clip_loader_node(clip_name: str, clip_type: str) -> dict:
+    """Select `CLIPLoaderGGUF` for `.gguf` text encoders, otherwise standard `CLIPLoader`."""
+    if str(clip_name).lower().endswith(".gguf"):
+        return {"class_type": "CLIPLoaderGGUF", "inputs": {"clip_name": clip_name, "type": clip_type}}
+    return {"class_type": "CLIPLoader", "inputs": {"clip_name": clip_name, "type": clip_type, "device": "default"}}
+
+
 def list_recipes(project=None) -> dict[str, Path]:
     found: dict[str, Path] = {}
     if BUILTIN_DIR.is_dir():
@@ -69,8 +96,8 @@ def _build_qwen_edit(spec: dict, *, images, prompt: str, seed: int, prefix: str,
     lightning = bool(p.get("lightning", True))
 
     g = {
-        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": m["unet"], "weight_dtype": "default"}},
-        "5": {"class_type": "CLIPLoader", "inputs": {"clip_name": m["clip"], "type": "qwen_image", "device": "default"}},
+        "1": unet_loader_node(m["unet"]),
+        "5": clip_loader_node(m["clip"], "qwen_image"),
         "6": {"class_type": "VAELoader", "inputs": {"vae_name": m["vae"]}},
         "13": {"class_type": "EmptySD3LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
         "15": {"class_type": "VAEDecode", "inputs": {"samples": ["14", 0], "vae": ["6", 0]}},
@@ -166,17 +193,18 @@ def build(name: str, *, project=None, images=(), prompt: str = "", seed: int = 1
     """Build a ComfyUI API graph from a versioned recipe JSON."""
     spec = load(name, project=project)
     merged_params = {**(params or {}), **{k: v for k, v in extra_params.items() if v is not None}}
+    merged_models = resolve_models(project, "still", spec.get("models") or DEFAULT_MODELS, models)
     resolved_mask = mask or mask_image
     builder = spec.get("builder")
     if builder == "qwen_edit_v1":
         return _build_qwen_edit(
             spec, images=images, prompt=prompt, seed=seed, prefix=prefix,
-            size=size, loras=loras, params=merged_params, models=models,
+            size=size, loras=loras, params=merged_params, models=merged_models,
         )
     if builder == "qwen_masked_inpaint_v1":
         return _build_qwen_masked_inpaint(
             spec, images=images, prompt=prompt, seed=seed, prefix=prefix,
-            size=size, loras=loras, mask=resolved_mask, params=merged_params, models=models,
+            size=size, loras=loras, mask=resolved_mask, params=merged_params, models=merged_models,
         )
     if isinstance(spec.get("graph_template"), dict):
         max_images = int(spec.get("max_images", 8))

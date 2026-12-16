@@ -245,26 +245,29 @@ share the work without conflicts, and section 16 the API any agent hooks into.
 | `cooker shot get <shot>` / `shot set <unit> <key> <value> [--expect hash]` | reads a card; sets one value, comments and layout kept, compare-and-swap (built) |
 | `cooker claim / release <shot>`, `cooker autopilot [on\|off]` | who drives a shot; whether agents may act (built) |
 | `cooker where <shot\|file>` | absolute paths to open for manual work; lineage takes→polish→edit (built) |
-| `cooker reviewer [on\|off] [--provider ...] [--model ...]`, `cooker review <shot>`, `cooker check <shot>` | fail-closed Checker (default on; configurable local/API vision); pre-flight audit; never approves (built) |
+| `cooker reviewer [on\|off] [--provider ...] [--model ...]`, `cooker review <shot> [--present] [--hold <seed> --defect ...]`, `cooker check <shot>` | fail-closed Checker (default on; configurable steering-agent/API/local vision + compact holds); pre-flight sampler/exposure/bloat audit; never approves (built) |
+| `cooker propose <kind> "<summary>"`, `cooker proposals [--status ...] [--resolve ...]` | proposal inbox (`.media-cooker/proposals.jsonl`) for baseline/harness evolution without mid-shot drift (built) |
+| `cooker skills [name]` | list or read built-in procedural skills without filesystem paths to `media_cooker` (built) |
 | `cooker voice pack <cast>` | reusable voice reference kit from casting/<cast>/voice (built) |
 | `cooker jobs [--all]`, `job <id> [--wait]`, `cancel <id>`, `worker` | the shared queue (built); `block`, `stills`, `takes` queue a job and follow it, `--detach` returns at once |
 | `cooker events [--since n]` | everything that happened, numbered (built) |
-| `cooker mcp` | the MCP server (built; registered for Cursor in `.cursor/mcp.json`) |
+| `cooker mcp` | standalone MCP server (`mcp 1.x` & `2.x`; global or per-project; serves `skill_list`, `skill_get`, `view`, `inspect_crop`, `preflight`, `propose`, etc.) |
 
 Every command takes `--json` and `--as <actor>` (`director`, `director (studio)`, `agent:<name>`; default `COOKER_ACTOR`,
-else `director`). Agents set `COOKER_ACTOR`; the MCP server defaults to `agent:mcp`.
+else `director` on a TTY or `agent:cli` non-interactively). Agents set `COOKER_ACTOR`; the MCP server defaults to `agent:mcp`.
 
 ### Skills
 
 | Skill | Teaches |
 | --- | --- |
-| `film-pipeline` | the stages, checkpoints, how to talk to the director, stop rules; start here |
-| `film-cast` | canon text, reference sheets, LoRA locks, test stills, identity checks |
-| `film-board` | shot cards, routes, coverage thinking, Blender cameras, the animatic |
-| `film-blocking` | grey blocking, playblasts, placeholder rules |
-| `film-prompts` | the templates per route and the rules behind each line |
-| `film-review` | screening takes, the independent checker (`cooker reviewer` / `cooker review`), what metrics may and may not decide (`pipeline/skills/film-review/`) |
-| `film-edit` | the VSE conventions, conform, sync, finish, render checks |
+| `film-pipeline` | the stages, checkpoints (`C1`–`C8`), peer interfaces, stop rules; start here |
+| `film-review` | fail-closed review gate (`cooker review --present`), vision routing, compact holds vs strict pass verdicts, quarantine |
+| `music-pipeline` | YuE2 round-based song scoring (`M1`–`M4`), stem lift, bar maps, Blender/LMMS DAW sessions |
+| `cooker-visual-qc` | mandatory full-res + `inspect_crop` 1:1 forensic visual audit (silhouette, hands/wrists, hips/legs, costume, likeness, props, seams) |
+| `cooker-diagnose` | root-cause triage tree (*3D blocking vs reference stack vs recipe vs prompt*) without mid-shot baseline drift |
+| `cooker-project-authoring` | authoring `<project>/metaprompts/*.yaml` and `<project>/recipes/*.json` under the `C1` baseline digest |
+| `cooker-retrospective` | two-check anti-scripting & underperforming-skill/recipe escalation (`propose` -> inform director before baseline changes) |
+| `record-decision` | mandatory 5-step ADR + PRD + `SYSTEM_MAP.md` + skill + invariant-test sync checklist |
 
 Each rule in a skill links to the failure it came from (this production's ADRs and transcripts, or the source). A skill
 stays short; the long history goes in `pipeline/skills/<name>/reference.md`.
@@ -437,9 +440,11 @@ Three levels over the same functions, so any agent can drive the kit as well as 
    coding agent in a terminal, a local model with a shell tool.
 2. **Python.** `media_cooker.api`: `status()`, `shot()`, `set()`, `submit()`, `jobs()`, `events()`, `approve()`,
    `claim()`. The CLI and the add-on's JSON calls go through it.
-3. **MCP server.** `cooker mcp` (stdio) exposes the same operations as tools (status, shot_get, shot_set, submit, jobs,
-   cancel, events, approve, claim, release) and contact sheets, boards and books as resources. Cursor and any MCP
-   client, including local-model front ends, hook in without reading the code.
+3. **MCP server.** `cooker mcp` (stdio, `mcp 1.x` & `2.x`) exposes 25 tools (`status`, `shot_get`, `shot_set`, `media`,
+   `view`, `inspect_crop`, `claim`, `release`, `submit`, `job`, `jobs`, `cancel`, `stop`, `note`, `decide`, `preflight`,
+   `propose`, `proposals`, `review`, `review_verdict`, `reviewer_config`, `events`, `song`, `skill_list`, `skill_get`)
+   plus `cooker://skill`. Can be registered once globally and resolves `<repo>` or `<repo>/production/project.yaml`
+   dynamically so film workspaces never need `media_cooker` source open in the IDE.
 
 `cooker status --json` always includes the single next action and why, so a small model can work step by step without a
 long context. Gates, claims and autopilot are enforced below the API, so no client, however capable, can skip a
@@ -547,16 +552,17 @@ Tests: `pipeline/tests/test_lessons.py`, `pipeline/tests/test_datasets_fx.py`.
 - **Deferred (needs director OK or more design):** queued upscale job into `polish/`; automatic VSE fps retime; Studio UI buttons for where/reviewer (CLI/MCP/API are enough for agents today).
 Tests for this section: `pipeline/tests/test_agency.py`.
 
-## 20. Architecture Governance, Project Metaprompts & Versioned Recipes (ADR 0001–0005)
+## 20. Architecture Governance, Standalone Core & Deterministic Baseline (ADR 0001–0006)
 
 Media Cooker is governed by an append-only ADR + PRD + System Map chain inside `docs/`:
 - **`docs/SYSTEM_MAP.md`** — Layer boundaries, non-negotiable invariants, and the 5-step governance update protocol.
-- **`docs/architectural-decisions/`** (`0001`–`0005`) — Authoritative engine architecture decisions.
+- **`docs/architectural-decisions/`** (`0001`–`0006`) — Authoritative engine architecture decisions.
 - **`docs/product-requirements/`** — Requirement contracts (`REQ-PIPE-*`, `REQ-REV-*`, `REQ-GOV-*`) linked to automated tests.
 
 Key structural contracts enforced by `tests/test_architecture_invariants.py`:
 - **Zero project hardcoding (`ADR 0002`):** `media_cooker/` and `skills/` contain no film-specific paths, cast prose, prop keywords, or chroma assumptions. Specialized still routes and post-stages are explicit opt-in only.
 - **Project metaprompts & versioned recipes (`ADR 0003`):** Projects declare custom prompt templates and still recipes in `<project>/metaprompts/stills.yaml` and custom/override ComfyUI graphs in `<project>/recipes/*.json`; Cooker ships frozen v1 recipes in `media_cooker/recipes/`.
 - **Declarative review rubrics (`ADR 0004`):** Projects declare review thresholds, preserve matte colors, domain taste themes, and `vision_rubric_notes` in `<project>/metaprompts/review.yaml`; Cooker executes them inside the fail-closed present gate.
-- **Modular composable skills (`ADR 0005`):** `skills/film-pipeline/`, `film-review/`, `record-decision/`, `cooker-visual-qc/`, `cooker-diagnose/`, and `cooker-project-authoring/`.
+- **Modular composable skills (`ADR 0005`):** `skills/film-pipeline/`, `film-review/`, `music-pipeline/`, `record-decision/`, `cooker-visual-qc/`, `cooker-diagnose/`, `cooker-project-authoring/`, and `cooker-retrospective/`.
+- **Standalone core, peer interfaces & deterministic baseline (`ADR 0006`):** `media_cooker.api` + `.media-cooker/events.jsonl` serve Blender Studio (`director (studio)` + Studio Chat LLM `director (via agent:studio-chat)`), MCP (`agent:mcp`), CLI, and future UIs identically. Approving `C1` hashes `project.yaml`, `metaprompts/*.yaml`, and `recipes/*.json`; non-director agents are blocked from mutating Ring-2 sampler/workflow keys via `shot_set` and submit structured improvement proposals via `propose` (`.media-cooker/proposals.jsonl`).
 

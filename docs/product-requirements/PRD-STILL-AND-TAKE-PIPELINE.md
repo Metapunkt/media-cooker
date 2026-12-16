@@ -4,7 +4,7 @@ title: Fixed Still & Take Pipeline with Project Metaprompts and Versioned Recipe
 status: implementing
 version: "1.0"
 owner: director
-last_reviewed: 2026-12-10
+last_reviewed: 2026-12-12
 primary_users: [director, driver_agent]
 supersedes: null
 ---
@@ -70,24 +70,28 @@ take so results remain consistent and repeatable across multiple projects.
 - **REQ-PIPE-005:** Color-keyed preserve passes (`still_preserve`, `take.preserve`) accept a configurable hex `color` (default `#00FF00`) and validate matte alignment before GPU runs.
 - **REQ-PIPE-006:** Every ComfyUI output — including intermediate/Stage-2 detail passes — runs void/NaN detection before compositing; void outputs retry cleanly once or quarantine to `_void/`.
 - **REQ-PIPE-007:** C4-approved blocking previews are hash-locked and archived to `blocking/_history/` before overwrite; overwriting requires `--force` or explicit blocking/camera change.
-- **REQ-PIPE-008:** `cooker check <shot>` (`preflight`) resolves and displays exact recipe, Picture slots, post-stages, assembled prompt, and open director notes before generation.
+- **REQ-PIPE-008:** `cooker check <shot>` (`preflight`) resolves and displays exact recipe, sampler/workflow parameters (`workflow`, `steps`, `cfg`, `denoise`, `lightning`, `negative_prompt`), `prompt_words` (>360 bloat warning), Picture slots, board-vs-ref `exposure_check`, multi-element `denoise=1.0` risk, `retrospective` status, and open director notes before generation.
+- **REQ-PIPE-009:** `blender/board.py` `setup_grey()` saves and returns a `restore()` callback for `render.engine`, `view_transform`, `look`, `exposure`, and `world.color` so grey blocking renders never leave mutated scene state behind.
+- **REQ-PIPE-010:** Clean-plate two-stage subject passes (`stage1_plate` or `plate*` project recipes) load cast `subject_loras`, composite the matte-masked 3D `board_preview` actor/props onto Stage 1's room crop while preserving Stage 1's clean background underneath `mask_back`, default to `fp8`-safe 4-step Lightning (`cfg=1.0`) with automatic Lightning retry fallback and `_void/` cleanup on failure, and reject unknown `still_*` / `still_subject_pass` / `still_preserve` keys in `preflight` (`ADR 0007`).
+- **REQ-PIPE-011:** Project recipes in `metaprompts/stills.yaml` may own Stage-2 topology via `subject_pass: false` (overriding any shot-level `still_subject_pass` block in both `preflight` and `generate`), load cast still LoRAs via `use_cast_loras: true`, and stage dynamic `shot_field` (e.g. unlocked `still_refine_from`), `cast_ref`, and `still_refs` image slots so steering agents can refine near-miss candidates in a single full-frame pass without mutating locked shot keys (`ADR 0008`).
+- **REQ-PIPE-012:** Recipe templates expose decoupled `{identity_triggers}`, `{costume_triggers}`, `{identity_canon}`, and `{costume_canon}` slots in both `still.py` and `preflight.py`, project recipes default `face_detail` to `False` (explicit opt-in), and `face_detail()` supports `face_only: true` plus an outer-band halo guard (`max_edge_shift`) so face likeness passes never corrupt hair, costume, or background (`ADR 0010`).
 
 ## Acceptance
 
 - Automated:
-  - `tests/test_architecture_invariants.py` (`REQ-PIPE-001`..`005`)
+  - `tests/test_architecture_invariants.py` (`REQ-PIPE-001`..`005`, `REQ-PIPE-008`..`010`)
   - `tests/test_harness_overhaul.py` (`REQ-PIPE-005`..`008`)
   - `tests/test_hardening.py`, `tests/test_preserve.py`, `tests/test_lessons.py`
 - Manual: Visual verification of live stills/takes by director eye at C5/C7.
 
 ## Constraints and dependencies
 
-- ADRs: [0002](../architectural-decisions/0002-project-agnostic-pipeline-and-explicit-opt-in.md), [0003](../architectural-decisions/0003-project-metaprompting-and-versioned-recipes.md)
+- ADRs: [0002](../architectural-decisions/0002-project-agnostic-pipeline-and-explicit-opt-in.md), [0003](../architectural-decisions/0003-project-metaprompting-and-versioned-recipes.md), [0006](../architectural-decisions/0006-standalone-core-peer-interfaces-and-deterministic-baseline.md), [0007](../architectural-decisions/0007-blackbox-mcp-reliability-and-two-stage-safety.md)
 - Normative design: `DESIGN.md`
 
 ## Evidence map
 
 - User workflow: `HOWTO.md`, `skills/film-pipeline/SKILL.md`, `skills/cooker-project-authoring/SKILL.md`
-- Normative contract: `DESIGN.md`, `media_cooker/metaprompts.py`, `media_cooker/recipes.py`
-- Architectural decisions: `ADR 0002`, `ADR 0003`
+- Normative contract: `DESIGN.md`, `media_cooker/metaprompts.py`, `media_cooker/recipes.py`, `media_cooker/preflight.py`, `media_cooker/adapters/still.py`, `blender/board.py`
+- Architectural decisions: `ADR 0002`, `ADR 0003`, `ADR 0006`, `ADR 0007`
 - Executable tests: `tests/test_architecture_invariants.py`, `tests/test_harness_overhaul.py`

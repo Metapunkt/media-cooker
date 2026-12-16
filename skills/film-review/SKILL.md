@@ -27,6 +27,7 @@ cooker check <shot>                                     # pre-flight audit: Pict
 cooker review <shot>                                    # structural + stated objectives
 cooker review <shot> --present [--quarantine]           # fail-closed present gate (provenance + heuristics + vision)
 cooker review <shot> --verdict <json|@file>             # submit steering-agent vision verdict (validates + builds sheet/holds)
+cooker review <shot> --hold <seed|file> --defect "..."  # compact fail-closed hold verdict (zero JSON boilerplate)
 cooker review <shot> --present --provider ... --model ... # one-off model override
 cooker review <shot> --present --vision off             # explicit heuristics-only override (stamps vision_bypassed)
 ```
@@ -34,7 +35,7 @@ cooker review <shot> --present --vision off             # explicit heuristics-on
 ## Vision routing & steering-agent handoff
 
 - **`auto` fallback order:** (1) Steering vision-capable agent (when `agent_vision` is enabled or `COOKER_AGENT_VISION=1` and an agent is steering) → (2) configured API vision model (`openai`/`anthropic`/`gemini` when API key is present) → (3) configured local Ollama vision model → (4) **fail closed (`hold`)**.
-- When routed to the steering agent, `cooker stills|takes` returns **`action: inspect_required` (`may_present=false`, exit 6)** and lists exact image paths (candidate, board, `subject_compare` 1:1 strip when cast refs apply, zoomed preserve crop / 5-frame take strip). Over MCP, call `review_inspect` (returns native MCP `Image` blocks) then `review_verdict`. Over CLI, open every image full-res (`skills/cooker-visual-qc/SKILL.md`) and run `cooker review <shot> --verdict <json|@file>`. Verdicts require literal observation notes + all booleans (including split `character_likeness_ok` and `costume_match_ok`) + `still_checks` answers and are bound to each candidate's SHA-256.
+- When routed to the steering agent, `cooker stills|takes` returns **`action: inspect_required` (`may_present=false`, exit 6)** and lists exact image paths (candidate, board, `subject_compare` 1:1 strip when cast refs apply, zoomed preserve crop / 5-frame take strip). Over MCP, call `review_inspect` (and `inspect_crop` for 1:1 detail regions — never write `PIL` crop scripts) then `review_verdict`. Passing candidates require full literal observation notes + all booleans + `still_checks` answers bound to SHA-256; failed candidates can be quarantined concisely via `{file, hold: true, defects: [...]}` (CLI: `cooker review <shot> --hold <seed|file> --defect "..."`).
 
 ## What the gate checks
 

@@ -69,9 +69,28 @@ def faceless_render(project, render_path, matte_path=None):
     return dst
 
 
-def face_detail(project, comfy, still_path, face_ref, loras, seed, prefix, size=1024, denoise=0.82, max_turn=25.0, render_path=None):
+def face_detail(
+    project,
+    comfy,
+    still_path,
+    face_ref,
+    loras,
+    seed,
+    prefix,
+    size=1024,
+    denoise=0.82,
+    max_turn=25.0,
+    render_path=None,
+    preserve_headwear=False,
+    face_only=False,
+    steps=4,
+    cfg=1.0,
+    lightning=True,
+    max_edge_shift=28.0,
+):
     """Detailer for medium/wide shots where the cast subject's face is a small fraction of the frame: crop around the face,
-    repaint the head at 1024 px with the locked anchor and LoRA, and keep whichever of before/after scores higher."""
+    repaint the face (or head when `face_only=False`) at 1024 px with the locked anchor and LoRA, and keep whichever of
+    before/after scores higher without introducing background halo/bleed (ADR 0010)."""
     from pathlib import Path
     from PIL import Image, ImageDraw, ImageFilter, ImageStat
     from .. import faces
@@ -106,8 +125,17 @@ def face_detail(project, comfy, still_path, face_ref, loras, seed, prefix, size=
     orig = crop
     k = size / (2 * half)
     oval = Image.new("L", (size, size), 0)
-    ex, ey = 0.62 * s * k, 0.8 * s * k
-    ImageDraw.Draw(oval).ellipse((size / 2 - ex, size / 2 - ey - 0.05 * size, size / 2 + ex, size / 2 + ey), fill=255)
+    fcx_o, fcy_o = (cx - box[0]) * k, ((y0 + y1) / 2 - box[1]) * k
+    if face_only:
+        # Tight inner-face ellipse: decouples face likeness from hair, headwear, costume, and background wall.
+        ex, ey = 0.48 * s * k, 0.56 * s * k
+        ImageDraw.Draw(oval).ellipse((fcx_o - ex, fcy_o - ey, fcx_o + ex, fcy_o + ey), fill=255)
+    elif preserve_headwear:
+        ex, ey = 0.62 * s * k, 0.62 * s * k
+        ImageDraw.Draw(oval).ellipse((fcx_o - ex, fcy_o - ey, fcx_o + ex, fcy_o + ey), fill=255)
+    else:
+        ex, ey = 0.62 * s * k, 0.8 * s * k
+        ImageDraw.Draw(oval).ellipse((size / 2 - ex, size / 2 - ey - 0.05 * size, size / 2 + ex, size / 2 + ey), fill=255)
     # Blank out the inner face oval when sim < 0.35 so Qwen cannot hand back a CG or drifted face unchanged
     blank = (before.get("sim") or 0) < 0.35
     if blank:
@@ -132,17 +160,38 @@ def face_detail(project, comfy, still_path, face_ref, loras, seed, prefix, size=
         if isinstance(_c, dict) and _c.get("trigger"):
             trig = _c["trigger"].strip() + " "
             break
-    prompt = (f"{trig}Picture 1 is a close crop of a film frame; the subject's face is a grey placeholder. "
-              "Draw their real photographic face and hair there so they are "
-              "exactly the person from Picture 2: the same face shape, eyes, natural brows, nose, lips, skin tone "
-              "with real pores and texture, hairline and hair, no makeup. "
-              "Keep the head angle, warm evening lighting, colour and focus of Picture 1 exactly; change "
-              "nothing else.") if blank else (
-              f"{trig}Picture 1 is a close crop of a film frame. Redraw only the subject's face and hair so they are "
-              "exactly the person from Picture 2: the same face shape, eyes, natural brows, nose, lips, skin tone "
-              "with real pores and texture, hairline and hair, no makeup. "
-              "Keep the head angle, expression, warm evening lighting, colour and focus of Picture 1 exactly; change "
-              "nothing else.")
+    if face_only:
+        prompt = (f"{trig}Picture 1 is a close crop of a film frame; the subject's face is a grey placeholder. "
+                  "Draw only their real photographic face inside the face area so they are exactly the person from Picture 2: "
+                  "the same face shape, eyes, natural brows, nose, lips, cheekbones, and skin tone with real pores and texture, no makeup. "
+                  "Do not alter the hair, hairline, headwear, collar, costume, or background. "
+                  "Keep the exact head angle, expression, lighting, colour and focus of Picture 1; change nothing else.") if blank else (
+                  f"{trig}Picture 1 is a close crop of a film frame. Redraw only the subject's face so they are "
+                  "exactly the person from Picture 2: the same face shape, eyes, natural brows, nose, lips, cheekbones, and skin tone "
+                  "with real pores and texture, no makeup. Do not alter the hair, hairline, headwear, collar, costume, or background. "
+                  "Keep the exact head angle, expression, lighting, colour and focus of Picture 1; change nothing else.")
+    elif preserve_headwear:
+        prompt = (f"{trig}Picture 1 is a close crop of a film frame; the subject's face is a grey placeholder beneath her wrapped headwear. "
+                  "Draw only her real photographic face there so she is exactly the person from Picture 2: the same face shape, "
+                  "eyes, natural brows, nose, lips, cheekbones, and skin tone with real pores and texture, no makeup. "
+                  "Do not draw bare hair or alter the wrapped headwear/gele covering her forehead and head. "
+                  "Keep the exact headwear, earrings, head angle, expression, lighting, colour and focus of Picture 1; change nothing else.") if blank else (
+                  f"{trig}Picture 1 is a close crop of a film frame. Redraw only the subject's face beneath her wrapped headwear so she is "
+                  "exactly the person from Picture 2: the same face shape, eyes, natural brows, nose, lips, cheekbones, and skin tone "
+                  "with real pores and texture, no makeup. Do not draw bare hair or alter the wrapped headwear/gele covering her forehead and head. "
+                  "Keep the exact headwear, earrings, head angle, expression, lighting, colour and focus of Picture 1; change nothing else.")
+    else:
+        prompt = (f"{trig}Picture 1 is a close crop of a film frame; the subject's face is a grey placeholder. "
+                  "Draw their real photographic face and hair there so they are "
+                  "exactly the person from Picture 2: the same face shape, eyes, natural brows, nose, lips, skin tone "
+                  "with real pores and texture, hairline and hair, no makeup. "
+                  "Keep the head angle, lighting, colour and focus of Picture 1 exactly; change "
+                  "nothing else.") if blank else (
+                  f"{trig}Picture 1 is a close crop of a film frame. Redraw only the subject's face and hair so they are "
+                  "exactly the person from Picture 2: the same face shape, eyes, natural brows, nose, lips, skin tone "
+                  "with real pores and texture, hairline and hair, no makeup. "
+                  "Keep the head angle, expression, lighting, colour and focus of Picture 1 exactly; change "
+                  "nothing else.")
     d = 1.0 if blank else denoise
     g = recipes.build(
         "qwen_masked_inpaint_v1",
@@ -155,9 +204,9 @@ def face_detail(project, comfy, still_path, face_ref, loras, seed, prefix, size=
         size=(size, size),
         loras=loras,
         denoise=d,
-        steps=4,
-        cfg=1.0,
-        lightning=True,
+        steps=int(steps),
+        cfg=float(cfg),
+        lightning=bool(lightning),
     )
     comfy.free()
     res = comfy.run(g)
@@ -174,6 +223,22 @@ def face_detail(project, comfy, still_path, face_ref, loras, seed, prefix, size=
             scale = 0.5 + 0.5 * os_ / rs
             chans.append(ch.point(lambda v, rm=rm, scale=scale, om=om: max(0, min(255, int(round((v - rm) * scale + om))))))
         rep = Image.merge("RGB", chans)
+    # Boundary halo guard: reject overwrites that paint a strong colour shift along the outer feather band
+    # (e.g. blue/bright wall halos or hair-spill artifacts around the head silhouette).
+    if max_edge_shift is not None and max_edge_shift > 0:
+        band = oval.point(lambda v: 255 if 24 <= v <= 220 else 0)
+        if band.getbbox():
+            o_stat = ImageStat.Stat(orig, band)
+            r_stat = ImageStat.Stat(rep, band)
+            edge_shift = sum(abs(r_stat.mean[i] - o_stat.mean[i]) for i in range(3)) / 3.0
+            if edge_shift > float(max_edge_shift):
+                for p in (cpath, mpath, alt):
+                    p.unlink(missing_ok=True)
+                print(
+                    f"COOKER FACE_DETAIL REJECT {still_path.name}: outer-band shift {edge_shift:.1f} > {max_edge_shift:.1f} (halo guard)",
+                    flush=True,
+                )
+                return
     rep = rep.resize((2 * half, 2 * half), Image.LANCZOS)
     a = oval.resize((2 * half, 2 * half))
     out = im.copy()
@@ -203,15 +268,156 @@ def _render_blocking_pass(project, unit, state, render, pass_name: str) -> Path:
     return dst
 
 
-def _stage_recipe_image(project, comfy, unit, state, render: Path, spec: dict, idx: int) -> str:
-    """Resolve and stage one image slot declared in a project recipe (`metaprompts/stills.yaml`)."""
+def _resolve_shot_field_path(project, unit, state: str, spec: dict, render: Path) -> Path:
+    """Resolve a project-relative image path declared on a shot card field (e.g. `still_refine_from`)."""
+    field = str(spec.get("field") or "").strip()
+    if not field:
+        raise ValueError(f"{unit.id}: recipe image with role='shot_field' requires `field`")
+    raw = unit.data.get(field)
+    if isinstance(raw, dict):
+        raw = raw.get(state) or raw.get("default")
+    rel = str(raw or "").strip()
+    if not rel:
+        if spec.get("fallback") == "blocking":
+            return render
+        raise ValueError(f"{unit.id}: shot card field {field!r} is required by this recipe")
+    src = (project.root / rel).resolve()
+    try:
+        src.relative_to(project.root.resolve())
+    except ValueError:
+        raise ValueError(f"{unit.id}: {field}={rel!r} must stay inside project root") from None
+    if not src.is_file():
+        raise FileNotFoundError(f"{unit.id}: {field} file missing: {rel}")
+    return src
+
+
+def _resolve_unit_cast_refs(project, unit, state: str, explicit_key: str | None = None) -> list[tuple[str, Path]]:
+    """Resolve the shot's cast reference images using the same `face_visible` / `cast_ref` rules as `_authored`."""
+    face_visible = unit.data.get("face_visible", True) is not False
+    costume = unit.data.get("costume", unit.parent.get("costume"))
+    cast_cfg = project.config.get("cast") or {}
+    out: list[tuple[str, Path]] = []
+    if unit.data.get("cast_ref") is False and not explicit_key:
+        return out
+    for who in unit.cast:
+        c = cast_cfg.get(who)
+        if not isinstance(c, dict):
+            continue
+        refs = c.get("references", [])
+        chosen: list[str] = []
+        if face_visible:
+            if isinstance(refs, dict):
+                ref_key = explicit_key or unit.data.get("cast_ref") or costume
+                picked = refs.get(ref_key) or refs.get(costume) or refs.get("default", [])
+                chosen = [picked] if isinstance(picked, str) else list(picked or [])
+            else:
+                chosen = [refs] if isinstance(refs, str) else list(refs or [])
+        else:
+            if isinstance(refs, dict):
+                ref_key = explicit_key or unit.data.get("cast_ref") or "back"
+                picked = refs.get(ref_key)
+                if picked:
+                    chosen = [picked] if isinstance(picked, str) else list(picked)
+        for ref in chosen:
+            out.append((who, project.root / ref))
+    return out
+
+
+def _resolve_unit_cast_parts(project, unit, state: str) -> dict[str, str]:
+    """Return decoupled identity vs. costume trigger and canon text for a unit's cast members (ADR 0010)."""
+    face_visible = unit.data.get("face_visible", True) is not False
+    costume = unit.data.get("costume", unit.parent.get("costume"))
+    cast_cfg = project.config.get("cast") or {}
+    stills_cfg = metaprompts.load_stills_config(project)
+    back_default = str(stills_cfg.get("default_back_canon") or _DEFAULT_BACK_CANON).strip()
+    skip_cast_ref = (unit.data.get("cast_ref") is False)
+    id_trigs, cos_trigs, id_canon, cos_canon = [], [], [], []
+    for who in unit.cast:
+        c = cast_cfg.get(who)
+        if not isinstance(c, dict):
+            continue
+        id_trigs.append(c.get("trigger", ""))
+        cos_trigs.append((c.get("tokens") or {}).get(costume, ""))
+        if face_visible:
+            id_canon.append(c.get("canon", ""))
+            cos_canon.append((c.get("costumes") or {}).get(costume, ""))
+        else:
+            id_canon.append(back_default if skip_cast_ref else (c.get("canon_back") or back_default))
+            cos_canon.append((c.get("costumes_back") or {}).get(costume, ""))
+    join = lambda xs: " ".join(x.strip() for x in xs if x and x.strip())
+    id_t, cos_t = join(id_trigs), join(cos_trigs)
+    id_c, cos_c = join(id_canon), join(cos_canon)
+    return {
+        "identity_triggers": id_t,
+        "costume_triggers": cos_t,
+        "identity_canon": id_c,
+        "costume_canon": cos_c,
+        "triggers": join([id_t, cos_t]),
+        "canon": join([id_c, cos_c]),
+    }
+
+
+def _resolve_unit_cast_text(project, unit, state: str) -> tuple[str, str]:
+    """Return `(triggers, canon)` text snippets for a unit's cast members."""
+    parts = _resolve_unit_cast_parts(project, unit, state)
+    return parts["triggers"], parts["canon"]
+
+
+def _effective_subject_pass(unit, state: str, recipe_hit) -> dict | None:
+    """Resolve `still_subject_pass`, honouring recipe-level `subject_pass: false` overrides (ADR 0008)."""
+    if recipe_hit is not None:
+        _, recipe = recipe_hit
+        if recipe.get("subject_pass") is False:
+            return None
+    return _subject_pass_spec(unit, state)
+
+
+def _stage_recipe_images(project, comfy, unit, state, render: Path, spec: dict, idx: int) -> list[str]:
+    """Resolve and stage one image slot entry declared in a project recipe (`metaprompts/stills.yaml`)."""
     from PIL import Image
     role = str(spec.get("role") or ("blocking" if idx == 0 else "asset")).strip()
     if role == "blocking":
         pass_name = str(spec.get("pass") or "").strip()
         src = _render_blocking_pass(project, unit, state, render, pass_name) if pass_name else render
+        # Guard (ADR 0010): blank the 3D stand-in's head on preview boards when face_visible is true
+        # (unless the recipe explicitly opts out with `faceless: false`) so Qwen treats the Blender
+        # figure as a pose/staging proxy rather than tracing the 3D CG doll face verbatim.
+        if (
+            pass_name in ("", "preview")
+            and unit.data.get("face_visible", True) is not False
+            and spec.get("faceless", True) is not False
+            and unit.cast
+        ):
+            matte = unit.folder / "blocking" / f"{unit.id}_{state}_matte.png"
+            src = faceless_render(project, src, matte)
         stage_name = spec.get("stage_name") or f"fk_{unit.id}_{state}.png"
-        return comfy.stage(src, str(stage_name))
+        return [comfy.stage(src, str(stage_name))]
+    if role == "shot_field":
+        src = _resolve_shot_field_path(project, unit, state, spec, render)
+        stage_name = spec.get("stage_name") or f"fk_{unit.id}_{state}_{src.stem}.png"
+        return [comfy.stage(src, str(stage_name))]
+    if role == "cast_ref":
+        refs = _resolve_unit_cast_refs(project, unit, state, explicit_key=spec.get("ref_key"))
+        if not refs and spec.get("optional") is not True:
+            raise FileNotFoundError(f"{unit.id}: recipe cast_ref slot resolved no cast reference")
+        staged = []
+        for i, (who, ref_path) in enumerate(refs):
+            if not ref_path.is_file():
+                raise FileNotFoundError(f"{unit.id}: cast reference missing: {ref_path}")
+            stage_name = spec.get("stage_name") or f"fk_{who}_ref_{idx}_{i}.png"
+            staged.append(comfy.stage(ref_path, str(stage_name)))
+        return staged
+    if role == "still_refs":
+        refs = unit.data.get("still_refs", [])
+        if isinstance(refs, dict):
+            refs = refs.get(state) or []
+        staged = []
+        for i, rel in enumerate(refs):
+            ref_path = project.root / rel
+            if not ref_path.is_file():
+                raise FileNotFoundError(f"{unit.id}: still_refs file missing: {rel}")
+            staged.append(comfy.stage(ref_path, f"fk_{unit.id}_ref{idx}_{i}.png"))
+        return staged
     rel = str(spec.get("path") or "").strip()
     if not rel:
         raise ValueError(f"{unit.id}: recipe image #{idx + 1} needs a `path`")
@@ -235,7 +441,7 @@ def _stage_recipe_image(project, comfy, unit, state, render: Path, spec: dict, i
         im.crop(box).save(dst)
         src = dst
     stage_name = str(spec.get("stage_name") or f"fk_{src.stem}.png")
-    return comfy.stage(src, stage_name)
+    return [comfy.stage(src, stage_name)]
 
 
 def _prepare_project_recipe(project, comfy, unit, state, render: Path, recipe_name: str, recipe: dict):
@@ -246,27 +452,35 @@ def _prepare_project_recipe(project, comfy, unit, state, render: Path, recipe_na
             f"{unit.id} (recipe {recipe_name!r}) needs at least one of {req_any} in shot.yaml"
         )
     blocking_pass = str(recipe.get("blocking_pass") or "").strip()
-    pic1 = _render_blocking_pass(project, unit, state, render, blocking_pass) if blocking_pass else render
     raw_images = recipe.get("images") or []
+    first_role = str(raw_images[0].get("role") or "").strip() if raw_images else ""
     images: list[str] = []
-    if raw_images and str(raw_images[0].get("role") or "") == "blocking":
+    if first_role in ("blocking", "shot_field"):
         for idx, item in enumerate(raw_images):
-            images.append(_stage_recipe_image(project, comfy, unit, state, render, item, idx))
+            images.extend(_stage_recipe_images(project, comfy, unit, state, render, item, idx))
     else:
+        pic1 = _render_blocking_pass(project, unit, state, render, blocking_pass) if blocking_pass else render
         images.append(comfy.stage(pic1, f"fk_{unit.id}_{state}.png"))
         for idx, item in enumerate(raw_images, start=1):
-            images.append(_stage_recipe_image(project, comfy, unit, state, render, item, idx))
+            images.extend(_stage_recipe_images(project, comfy, unit, state, render, item, idx))
     max_imgs = int(recipe.get("max_images", MAX_IMAGES))
     if len(images) > max_imgs:
         raise ValueError(f"{unit.id}: recipe {recipe_name!r} staged {len(images)} images (max {max_imgs})")
     template = str(recipe.get("prompt_template") or "").strip()
     if not template:
         raise ValueError(f"{unit.id}: recipe {recipe_name!r} has no prompt_template")
+    cast_parts = _resolve_unit_cast_parts(project, unit, state)
     ctx = {
         "framing": " ".join(str(unit.data.get("framing") or "").split()),
         "picture": " ".join(str(unit.data.get("picture") or "").split()),
         "still": " ".join(str((unit.data.get("still") or {}).get(state) or "").split()),
         "style": _still_style(project, unit),
+        "triggers": cast_parts["triggers"],
+        "canon": cast_parts["canon"],
+        "identity_triggers": cast_parts["identity_triggers"],
+        "costume_triggers": cast_parts["costume_triggers"],
+        "identity_canon": cast_parts["identity_canon"],
+        "costume_canon": cast_parts["costume_canon"],
         "shot": unit.shot,
         "unit": unit.id,
         "state": state,
@@ -278,6 +492,10 @@ def _prepare_project_recipe(project, comfy, unit, state, render: Path, recipe_na
         "lightning": bool(recipe.get("lightning", False)),
         "steps": int(recipe.get("steps", 4 if recipe.get("lightning") else 20)),
         "cfg": float(recipe.get("cfg", 1.0 if recipe.get("lightning") else 3.0)),
+        "use_cast_loras": bool(recipe.get("use_cast_loras", False)),
+        # Project-declared recipes opt in explicitly to post-render face_detail (ADR 0002 / ADR 0010).
+        "face_detail": recipe.get("face_detail", False),
+        "size": tuple(recipe["size"]) if recipe.get("size") else None,
     }
     return images, prompt, params
 
@@ -295,17 +513,19 @@ def generate(project, comfy, unit, state, seeds, out_dir):
         raise FileNotFoundError(f"{render}: run cooker block {unit.shot} first")
     matte = unit.folder / "blocking" / f"{unit.id}_{state}_matte.png"
     size = tuple(unit.data.get("still_size", project.config.get("working_size", (1280, 720))))
-    subj_spec = _subject_pass_spec(unit, state)
-    _validate_preserve(project, unit, state, render)
-    _validate_subject_pass(project, unit, state, size=size)
-    use_stage1_plate = bool(subj_spec and (subj_spec.get("stage1") == "plate" or subj_spec.get("use_plate")))
     recipe_hit = metaprompts.resolve_still_recipe(project, unit, state)
+    subj_spec = _effective_subject_pass(unit, state, recipe_hit)
+    _validate_preserve(project, unit, state, render)
+    if subj_spec:
+        _validate_subject_pass(project, unit, state, size=size)
+    use_stage1_plate = _uses_stage1_plate(subj_spec)
     subject_loras = []
     recipe_params = None
     if recipe_hit is not None:
         recipe_name, recipe = recipe_hit
         images, prompt, recipe_params = _prepare_project_recipe(project, comfy, unit, state, render, recipe_name, recipe)
-        loras, face_anchor = [], None
+        subject_loras, face_anchor = _stage2_cast_loras(project, unit, state)
+        loras = list(subject_loras) if recipe_params.get("use_cast_loras") else []
         print(f"COOKER STILL ROUTE recipe:{recipe_name} workflow={recipe_params['workflow']}", flush=True)
     elif use_stage1_plate:
         plate_path = _resolve_stage1_plate(project, unit, state, subj_spec)
@@ -319,10 +539,20 @@ def generate(project, comfy, unit, state, seeds, out_dir):
         comfy.free()
         if recipe_params is not None:
             workflow = recipe_params["workflow"]
-            denoise = recipe_params["denoise"]
-            steps = recipe_params["steps"]
-            cfg = recipe_params["cfg"]
-            lightning = recipe_params["lightning"]
+            # Allow explicit shot-level technical steering overrides on top of recipe defaults (ADR 0009).
+            def _shot_ov(key, default):
+                if key not in unit.data or unit.data.get(key) is None:
+                    return default
+                v = unit.data.get(key)
+                if isinstance(v, dict):
+                    return v.get(state, v.get("default", default))
+                return v
+            lightning = bool(_shot_ov("still_lightning", recipe_params["lightning"]))
+            denoise = float(_shot_ov("still_denoise", recipe_params["denoise"]))
+            default_steps = 4 if (lightning and not recipe_params["lightning"]) else recipe_params["steps"]
+            default_cfg = 1.0 if (lightning and not recipe_params["lightning"]) else recipe_params["cfg"]
+            steps = int(_shot_ov("still_steps", default_steps))
+            cfg = float(_shot_ov("still_cfg", default_cfg))
         else:
             workflow = str(unit.data.get("still_workflow", project.config.get("still_workflow", "qwen_edit_v1")))
             denoise = unit.data.get("still_denoise", project.config.get("still_denoise", 1.0))
@@ -343,21 +573,100 @@ def generate(project, comfy, unit, state, seeds, out_dir):
             if isinstance(cfg, dict):
                 cfg = cfg.get(state, cfg.get("default", default_cfg))
             cfg = float(cfg)
-        size = tuple(unit.data.get("still_size", project.config.get("working_size", (1280, 720))))
+        _rec_sz = recipe_params.get("size") if recipe_params else None
+        size = tuple(unit.data.get("still_size", _rec_sz or project.config.get("working_size", (1280, 720))))
         result = comfy.run(graph(images, prompt, seed, f"cooker/{unit.id}_{state}", size, loras,
                                  denoise=denoise, steps=steps, cfg=cfg, lightning=lightning,
                                  workflow=workflow, project=project))
         dst = comfy.fetch(result, out_dir / f"{unit.id}_{state}_s{seed}.png", node="16")
-        if guards.void(dst):
-            continue
+        if guards.blank(dst):
+            # Automatic 1x VRAM-free retry on transient ComfyUI black/flat NaN voids.
+            # When non-Lightning Qwen fp8mixed returns NaN (especially without LoRAs), fall back
+            # cleanly to 4-step bf16 Lightning (steps=4, cfg=1.0) which is immune to bare-fp8 NaN.
+            try:
+                comfy.free(unload=True)
+            except Exception:
+                pass
+            if not lightning:
+                retry_lightning, retry_steps, retry_cfg = True, 4, 1.0
+                print(
+                    f"COOKER VOID RETRY {dst}: black/flat result (fp8 NaN at cfg={cfg}); "
+                    f"freed VRAM and falling back to 4-step Lightning (cfg=1.0)",
+                    flush=True,
+                )
+            else:
+                retry_lightning, retry_steps, retry_cfg = lightning, steps, cfg
+                print(f"COOKER VOID RETRY {dst}: black/flat result; freed VRAM and retrying once", flush=True)
+            result = comfy.run(graph(images, prompt, seed, f"cooker/{unit.id}_{state}", size, loras,
+                                     denoise=denoise, steps=retry_steps, cfg=retry_cfg, lightning=retry_lightning,
+                                     workflow=workflow, project=project))
+            dst = comfy.fetch(result, out_dir / f"{unit.id}_{state}_s{seed}.png", node="16")
+            if guards.void(dst):
+                continue
         if subj_spec:
-            subject_detail(project, comfy, dst, unit, state, subject_loras, seed, f"cooker/{unit.id}_{state}_s{seed}")
-        if face_anchor and unit.data.get("face_visible", True):
-            face_detail(project, comfy, dst, face_anchor, subject_loras, seed, f"cooker/{unit.id}_{state}_s{seed}", render_path=render)
+            ok_subj = subject_detail(project, comfy, dst, unit, state, subject_loras, seed, f"cooker/{unit.id}_{state}_s{seed}")
+            if ok_subj is False:
+                guards.void_force(dst, reason="Stage-2 subject_detail returned black/flat (fp8 NaN)")
+                continue
+        fd_cfg = unit.data.get("still_face_detail", False) if recipe_params is None else recipe_params.get("face_detail", False)
+        run_face_detail = bool(fd_cfg)
+        if run_face_detail and unit.data.get("face_visible", True):
+            fd_opts = fd_cfg if isinstance(fd_cfg, dict) else {}
+            fd_ref = (project.root / fd_opts["ref"]) if fd_opts.get("ref") else face_anchor
+            if fd_ref and Path(fd_ref).is_file():
+                face_detail(
+                    project,
+                    comfy,
+                    dst,
+                    fd_ref,
+                    subject_loras,
+                    seed,
+                    f"cooker/{unit.id}_{state}_s{seed}",
+                    denoise=float(fd_opts.get("denoise", 0.82)),
+                    render_path=render,
+                    preserve_headwear=bool(fd_opts.get("preserve_headwear")),
+                    face_only=bool(fd_opts.get("face_only")),
+                    steps=int(fd_opts.get("steps", 4)),
+                    cfg=float(fd_opts.get("cfg", 1.0)),
+                    lightning=bool(fd_opts.get("lightning", True)),
+                    max_edge_shift=float(fd_opts.get("max_edge_shift", 28.0)),
+                )
         preserve_locked_print(project, unit, state, dst, render)
         made.append(dst)
         print("COOKER STILL", made[-1], flush=True)
     return made, prompt
+
+
+def _uses_stage1_plate(spec: dict | None) -> bool:
+    """True when `still_subject_pass` declares a clean Stage-1 plate (explicit `stage1_plate`, `stage1: plate`, or `use_plate`)."""
+    return bool(spec and (spec.get("stage1") == "plate" or spec.get("use_plate") or spec.get("stage1_plate")))
+
+
+def _stage1_excludes_actor(project, unit, state: str, spec: dict | None) -> bool:
+    """True when Stage 1 rendered a clean room plate without the foreground 3D actor proxy."""
+    if not spec:
+        return False
+    if spec.get("composite_board") is not None:
+        return bool(spec.get("composite_board"))
+    if _uses_stage1_plate(spec):
+        return True
+    recipe_hit = metaprompts.resolve_still_recipe(project, unit, state)
+    if recipe_hit is not None:
+        _, rec = recipe_hit
+        passes = [str(rec.get("blocking_pass") or "")]
+        for im_s in rec.get("images") or []:
+            if isinstance(im_s, dict) and str(im_s.get("role") or "blocking") == "blocking":
+                passes.append(str(im_s.get("pass") or ""))
+        if any("plate" in p for p in passes):
+            return True
+    return False
+
+
+def _resolve_subject_matte(project, unit, state: str, spec: dict | None) -> Path:
+    explicit = str((spec or {}).get("matte") or "").strip()
+    if explicit:
+        return project.root / explicit
+    return unit.folder / "blocking" / f"{unit.id}_{state}_matte.png"
 
 
 def _subject_pass_spec(unit, state: str) -> dict | None:
@@ -369,7 +678,7 @@ def _subject_pass_spec(unit, state: str) -> dict | None:
         spec = raw[state]
     elif "default" in raw and isinstance(raw["default"], dict):
         spec = raw["default"]
-    elif any(k in raw for k in ("box", "crop", "cast_ref", "denoise", "prompt", "matte", "mask_mode", "stage1", "use_plate", "enabled")):
+    elif any(k in raw for k in ("box", "crop", "cast_ref", "denoise", "prompt", "matte", "mask_mode", "stage1", "use_plate", "stage1_plate", "composite_board", "enabled")):
         spec = raw
     else:
         return None
@@ -441,18 +750,8 @@ def _stage1_plate_prompt(project, unit, state: str, spec: dict) -> str:
     return " ".join(x for x in (body, style) if x)
 
 
-def _authored_plate_stage1(project, comfy, unit, state: str, plate_path: Path, spec: dict):
-    """Stage 1 on a clean room plate (without cast proxy): runs without cast LoRAs, cast triggers, or cast refs
-    so Stage 1 renders a 100% clean photographic room + props with zero proxy ghost behind the Stage 2 subject."""
-    images = [comfy.stage(plate_path, f"fk_{unit.id}_{state}_plate.png")]
-    refs = unit.data.get("still_refs", [])
-    if isinstance(refs, dict):
-        refs = refs.get(state) or []
-    for i, ref in enumerate(refs):
-        images.append(comfy.stage(project.root / ref, f"fk_{unit.id}_ref{i}.png"))
-    if len(images) > MAX_IMAGES:
-        raise ValueError(f"{unit.id}: {len(images)} Stage-1 plate images exceeds Qwen's {MAX_IMAGES}-image limit")
-    # Collect cast LoRAs + face anchor strictly for Stage 2 (subject_detail / face_detail), NOT Stage 1.
+def _stage2_cast_loras(project, unit, state: str):
+    """Collect cast still LoRAs and front face anchor strictly for Stage 2 (`subject_detail` / `face_detail`)."""
     subject_loras = []
     face_anchor = None
     face_visible = unit.data.get("face_visible", True) is not False
@@ -474,6 +773,21 @@ def _authored_plate_stage1(project, comfy, unit, state: str, plate_path: Path, s
                     face_anchor = project.root / picked
             elif isinstance(crefs, str) and crefs:
                 face_anchor = project.root / crefs
+    return subject_loras, face_anchor
+
+
+def _authored_plate_stage1(project, comfy, unit, state: str, plate_path: Path, spec: dict):
+    """Stage 1 on a clean room plate (without cast proxy): runs without cast LoRAs, cast triggers, or cast refs
+    so Stage 1 renders a 100% clean photographic room + props with zero proxy ghost behind the Stage 2 subject."""
+    images = [comfy.stage(plate_path, f"fk_{unit.id}_{state}_plate.png")]
+    refs = unit.data.get("still_refs", [])
+    if isinstance(refs, dict):
+        refs = refs.get(state) or []
+    for i, ref in enumerate(refs):
+        images.append(comfy.stage(project.root / ref, f"fk_{unit.id}_ref{i}.png"))
+    if len(images) > MAX_IMAGES:
+        raise ValueError(f"{unit.id}: {len(images)} Stage-1 plate images exceeds Qwen's {MAX_IMAGES}-image limit")
+    subject_loras, face_anchor = _stage2_cast_loras(project, unit, state)
     prompt = _stage1_plate_prompt(project, unit, state, spec)
     return images, [], subject_loras, face_anchor, prompt
 
@@ -491,27 +805,31 @@ def _validate_subject_pass(project, unit, state: str, size: tuple[int, int] = (1
             f"{unit.id} still_subject_pass cast reference missing ({ref}); configure cast.<who>.references or still_subject_pass.cast_ref"
         )
     stage1_plate_rel = None
-    if spec.get("stage1") == "plate" or spec.get("use_plate"):
+    if _uses_stage1_plate(spec):
         plate = _resolve_stage1_plate(project, unit, state, spec)
         if not plate.is_file():
             raise FileNotFoundError(
                 f"{unit.id} still_subject_pass.stage1=plate missing ({plate}); run `cooker block {unit.shot} --passes plate_cycles`"
             )
         stage1_plate_rel = project.rel(plate)
+    matte = _resolve_subject_matte(project, unit, state, spec)
     if spec.get("box"):
         bx = _resolve_box_px(spec["box"], size)
     else:
-        matte = unit.folder / "blocking" / f"{unit.id}_{state}_matte.png"
         if not matte.is_file():
             raise FileNotFoundError(
-                f"{unit.id} still_subject_pass needs `box: [x0, y0, x1, y1]` or blocking/{matte.name}"
+                f"{unit.id} still_subject_pass needs `box: [x0, y0, x1, y1]` or {project.rel(matte)}"
             )
         bx = None
     if spec.get("crop"):
         cx = _resolve_box_px(spec["crop"], size)
         if bx is not None and (cx[0] > bx[0] or cx[1] > bx[1] or cx[2] < bx[2] or cx[3] < bx[3]):
             raise ValueError(f"{unit.id} still_subject_pass.crop {cx} must enclose box {bx}")
-    out = {"cast_ref": project.rel(ref), "spec": spec}
+    out = {
+        "cast_ref": project.rel(ref),
+        "spec": spec,
+        "composite_board": _stage1_excludes_actor(project, unit, state, spec),
+    }
     if stage1_plate_rel:
         out["stage1_plate"] = stage1_plate_rel
     return out
@@ -600,11 +918,11 @@ def subject_detail(project, comfy, still_path, unit, state, loras, seed, prefix)
     if ref is None or not ref.is_file():
         raise FileNotFoundError(f"{unit.id} still_subject_pass cast ref missing: {ref}")
 
+    matte_path = _resolve_subject_matte(project, unit, state, spec)
     if spec.get("box"):
         bx0, by0, bx1, by1 = _resolve_box_px(spec["box"], (w, h))
     else:
-        matte = unit.folder / "blocking" / f"{unit.id}_{state}_matte.png"
-        found = _matte_bbox_px(matte, (w, h)) if matte.is_file() else None
+        found = _matte_bbox_px(matte_path, (w, h)) if matte_path.is_file() else None
         if found is None:
             raise ValueError(f"{unit.id} still_subject_pass has no valid box or matte")
         bx0, by0, bx1, by1 = found
@@ -633,7 +951,6 @@ def subject_detail(project, comfy, still_path, unit, state, loras, seed, prefix)
         int(round((by1 - cy0) * sy)),
     )
     feather = int(spec.get("feather", 22))
-    matte_path = unit.folder / "blocking" / f"{unit.id}_{state}_matte.png"
     use_matte = (spec.get("mask_mode") == "matte") or (not spec.get("box") and matte_path.is_file())
     raw_matte_big = None
     if use_matte and matte_path.is_file():
@@ -667,7 +984,21 @@ def subject_detail(project, comfy, still_path, unit, state, loras, seed, prefix)
     crop_orig = im.crop(crop_box)
     crop_big = crop_orig.resize((cw, ch), Image.LANCZOS)
 
-    blank_mode = spec.get("blank_proxy", "blur")
+    # When Stage 1 rendered a clean empty room plate (`stage1_plate` / `plate_cycles`), composite the 3D stand-in
+    # and held props from `board_preview` onto `crop_big` as Stage 2's spatial guide while keeping `crop_orig`
+    # clean underneath `mask_back` so narrower real shoulders never leave a 3D proxy halo.
+    composite_board = _stage1_excludes_actor(project, unit, state, spec)
+    board_preview = unit.folder / "blocking" / f"{unit.id}_{state}_preview.png"
+    composited_actor = False
+    if composite_board and board_preview.is_file() and raw_matte_big is not None:
+        face_visible = unit.data.get("face_visible", True) is not False
+        src_board = faceless_render(project, board_preview, matte_path) if face_visible else board_preview
+        board_crop_big = Image.open(src_board).convert("RGB").resize((w, h), Image.LANCZOS).crop(crop_box).resize((cw, ch), Image.LANCZOS)
+        comp_alpha = raw_matte_big.filter(ImageFilter.GaussianBlur(radius=2.0))
+        crop_big = Image.composite(board_crop_big, crop_big, comp_alpha)
+        composited_actor = True
+
+    blank_mode = spec.get("blank_proxy", False if composited_actor else "blur")
     if blank_mode in (True, "blur"):
         # Destroy sharp 3D proxy sleeve/shoulder/hair edges inside the subject core while keeping room/mannequin sharp
         if raw_matte_big is not None:
@@ -720,10 +1051,10 @@ def subject_detail(project, comfy, still_path, unit, state, loras, seed, prefix)
     mname = comfy.stage(mpath, f"fk_smask_{still_path.stem}.png")
     rname = comfy.stage(ref, f"fk_sref_{ref.stem}.png")
 
-    lightning = bool(spec.get("lightning", False))
+    lightning = bool(spec.get("lightning", True))
     steps = int(spec.get("steps", 4 if lightning else 20))
-    cfg = float(spec.get("cfg", 1.0 if lightning else 3.5))
-    denoise = float(spec.get("denoise", 1.0 if blank_mode else 0.92))
+    cfg = float(spec.get("cfg", 1.0 if lightning else 2.5))
+    denoise = float(spec.get("denoise", 1.0 if (blank_mode or composited_actor) else 0.92))
 
     stage2_loras = list(loras)
     if spec.get("lora_strength") is not None and stage2_loras:
@@ -733,18 +1064,21 @@ def subject_detail(project, comfy, still_path, unit, state, loras, seed, prefix)
     custom_prompt = str(spec.get("prompt") or "").strip()
     if custom_prompt:
         trig_bits = []
+        low_custom = custom_prompt.lower()
         costume = unit.data.get("costume", unit.parent.get("costume"))
         for who in unit.cast:
             c = (project.config.get("cast") or {}).get(who) or {}
-            if c.get("trigger"):
-                trig_bits.append(str(c["trigger"]).strip())
-            if (c.get("tokens") or {}).get(costume):
-                trig_bits.append(str(c["tokens"][costume]).strip())
+            t_str = str(c.get("trigger") or "").strip()
+            if t_str and t_str.lower() not in low_custom:
+                trig_bits.append(t_str)
+            tok_str = str((c.get("tokens") or {}).get(costume) or "").strip()
+            if tok_str and tok_str.lower() not in low_custom:
+                trig_bits.append(tok_str)
         prompt = " ".join(x for x in (*trig_bits, custom_prompt) if x)
     else:
         prompt = _default_subject_prompt(project, unit, state)
 
-    def _run_stage2(s_seed: int):
+    def _run_stage2(s_seed: int, *, use_lightning: bool = lightning, use_steps: int = steps, use_cfg: float = cfg):
         workflow_name = str(spec.get("workflow") or "qwen_masked_inpaint_v1")
         g = recipes.build(
             workflow_name,
@@ -757,9 +1091,9 @@ def subject_detail(project, comfy, still_path, unit, state, loras, seed, prefix)
             size=(cw, ch),
             loras=stage2_loras,
             denoise=denoise,
-            steps=steps,
-            cfg=cfg,
-            lightning=lightning,
+            steps=use_steps,
+            cfg=use_cfg,
+            lightning=use_lightning,
         )
         comfy.free()
         res = comfy.run(g)
@@ -773,13 +1107,21 @@ def subject_detail(project, comfy, still_path, unit, state, loras, seed, prefix)
 
     rep_raw = _run_stage2(int(seed) + 1000)
     if _is_void_image(rep_raw):
-        print(f"COOKER SUBJECT_PASS VOID {still_path}: Stage 2 returned black/flat (fp8 NaN); retrying once", flush=True)
         comfy.free(unload=True)
-        rep_raw = _run_stage2(int(seed) + 1007)
+        if not lightning and spec.get("nan_fallback", True) is not False:
+            print(
+                f"COOKER SUBJECT_PASS VOID {still_path}: Stage 2 returned black/flat (fp8 NaN at cfg={cfg}); "
+                "falling back to 4-step Lightning (cfg=1.0) on retry",
+                flush=True,
+            )
+            rep_raw = _run_stage2(int(seed) + 1007, use_lightning=True, use_steps=4, use_cfg=1.0)
+        else:
+            print(f"COOKER SUBJECT_PASS VOID {still_path}: Stage 2 returned black/flat; retrying once", flush=True)
+            rep_raw = _run_stage2(int(seed) + 1007)
         if _is_void_image(rep_raw):
-            for tmp_f in (cpath, mpath, alt):
+            for tmp_f in (cpath, mpath, alt, presubj):
                 tmp_f.unlink(missing_ok=True)
-            raise RuntimeError(f"{unit.id} still_subject_pass Stage 2 returned black/flat twice (fp8 NaN); lower cfg or retry")
+            return False
 
     rep = rep_raw.resize((crop_w, crop_h), Image.LANCZOS)
     mask_back = mask_big.resize((crop_w, crop_h), Image.LANCZOS)
@@ -788,7 +1130,11 @@ def subject_detail(project, comfy, still_path, unit, state, loras, seed, prefix)
     out.save(still_path)
     for tmp_f in (cpath, mpath, alt):
         tmp_f.unlink(missing_ok=True)
-    print(f"COOKER SUBJECT_PASS {still_path} box={rel_box} ref={project.rel(ref)}", flush=True)
+    print(
+        f"COOKER SUBJECT_PASS {still_path} box={rel_box} ref={project.rel(ref)} composite_board={composited_actor}",
+        flush=True,
+    )
+    return True
 
 
 def _preserve_spec(project, unit, state, render):

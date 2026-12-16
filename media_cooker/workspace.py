@@ -91,38 +91,109 @@ def _copy_to_comfy_workflows(project, wf_path: Path, unit, kind: str) -> str:
         return ""
 
 
+def _unit_still_refs(unit, state: str) -> list[str]:
+    refs = unit.data.get("still_refs") or []
+    if isinstance(refs, dict):
+        refs = refs.get(state) or []
+    return [r for r in refs if r]
+
+
+def _unit_cast_ref_pairs(project, unit, state: str) -> list[tuple[Path, str]]:
+    """Return [(source_path, staged_name), ...] for cast refs in a custom still workflow."""
+    face_vis = unit.data.get("face_visible", True) is not False
+    costume = unit.data.get("costume", unit.parent.get("costume"))
+    cast = project.config.get("cast") or {}
+    pairs: list[tuple[Path, str]] = []
+    if unit.data.get("cast_ref") is False:
+        return pairs
+    for who in unit.cast:
+        c = cast.get(who) or {}
+        refs = c.get("references") or {}
+        if not face_vis:
+            ref = refs.get("back") if isinstance(refs, dict) else None
+            if isinstance(ref, list):
+                ref = ref[0] if ref else None
+            if isinstance(ref, str) and ref:
+                pairs.append((project.root / ref, f"fk_cast_{who}_back.png"))
+        else:
+            if isinstance(refs, dict):
+                ref_key = unit.data.get("cast_ref") or costume
+                ref = refs.get(ref_key) or refs.get(costume) or refs.get("default")
+            else:
+                ref = refs
+            if isinstance(ref, list):
+                ref = ref[0] if ref else None
+            if isinstance(ref, str) and ref:
+                pairs.append((project.root / ref, f"fk_cast_{who}_default.png"))
+    return pairs
+
+
+def stage_custom_still_inputs(project, comfy, unit, state: str = "start") -> list[str]:
+    """Stage the board preview, cast references, and still_refs referenced by an exported custom still workflow."""
+    from .adapters import still as still_ad
+    staged: list[str] = []
+    render = still_ad.from_still(project, unit, state) or unit.folder / "blocking" / f"{unit.id}_{state}_preview.png"
+    if render.is_file():
+        matte = unit.folder / "blocking" / f"{unit.id}_{state}_matte.png"
+        face_vis = unit.data.get("face_visible", True) is not False
+        src = still_ad.faceless_render(project, render, matte) if (unit.cast and face_vis and not unit.data.get("still_from")) else render
+        staged.append(comfy.stage(src, f"fk_{unit.id}_{state}_board.png"))
+    for ref_path, stage_name in _unit_cast_ref_pairs(project, unit, state):
+        if len(staged) >= still_ad.MAX_IMAGES:
+            break
+        if ref_path.is_file():
+            staged.append(comfy.stage(ref_path, stage_name))
+    for i, ref in enumerate(_unit_still_refs(unit, state)):
+        if len(staged) >= still_ad.MAX_IMAGES:
+            break
+        ref_path = project.root / ref
+        if ref_path.is_file():
+            staged.append(comfy.stage(ref_path, f"fk_{unit.id}_ref{i}.png"))
+    return staged
+
+
 def _build_default_still_graph(project, unit, state: str = "start", seed: int = 1) -> dict:
     """Build the default Qwen still graph offline (using staged filenames) for manual editing."""
     from .adapters import still as still_ad
     size = tuple(unit.data.get("still_size") or project.config.get("working_size", (1280, 720)))
-    face_vis = unit.data.get("face_visible", True)
-    preview = unit.folder / "blocking" / f"{unit.id}_{state}_preview.png"
-    images = [f"fk_{unit.id}_{state}_board.png"] if preview.is_file() else ["board_preview.png"]
+    images = [f"fk_{unit.id}_{state}_board.png"]
     cast = project.config.get("cast") or {}
     loras = []
     override_str = unit.data.get("still_lora_strength")
+    for _, stage_name in _unit_cast_ref_pairs(project, unit, state):
+        if len(images) < still_ad.MAX_IMAGES:
+            images.append(stage_name)
     for who in unit.cast:
         c = cast.get(who) or {}
-        refs = c.get("references") or {}
-        if not face_vis and refs.get("back"):
-            images.append(f"fk_cast_{who}_back.png")
-        elif refs.get("default"):
-            images.append(f"fk_cast_{who}_default.png")
         if c.get("lora"):
-            strength = float(override_str) if override_str is not None else float(c.get("lora_strength", 0.55))
-            loras.append((c["lora"], strength))
-    for i, ref in enumerate(unit.data.get("still_refs") or []):
+            strength = override_str.get(state, override_str.get("default", c.get("lora_strength", 0.55))) if isinstance(override_str, dict) else (override_str if override_str is not None else c.get("lora_strength", 0.55))
+            loras.append((c["lora"], float(strength)))
+    for i, _ref in enumerate(_unit_still_refs(unit, state)):
         if len(images) < still_ad.MAX_IMAGES:
             images.append(f"fk_{unit.id}_ref{i}.png")
     prompt = str((unit.data.get("still") or {}).get(state) or "").strip()
     denoise = unit.data.get("still_denoise", project.config.get("still_denoise", 1.0))
     if isinstance(denoise, dict):
         denoise = denoise.get(state, denoise.get("default", 1.0))
-    lightning = unit.data.get("still_lightning", True)
-    cfg = unit.data.get("still_cfg")
+    lightning = unit.data.get("still_lightning", project.config.get("still_lightning", True))
+    if isinstance(lightning, dict):
+        lightning = lightning.get(state, lightning.get("default", True))
+    lightning = bool(lightning)
+    default_steps = 4 if lightning else 20
+    default_cfg = 1.0 if lightning else 3.0
+    steps = unit.data.get("still_steps", project.config.get("still_steps", default_steps))
+    if isinstance(steps, dict):
+        steps = steps.get(state, steps.get("default", default_steps))
+    cfg = unit.data.get("still_cfg", project.config.get("still_cfg", default_cfg))
+    if isinstance(cfg, dict):
+        cfg = cfg.get(state, cfg.get("default", default_cfg))
+    steps = int(default_steps if steps is None else steps)
+    cfg = float(default_cfg if cfg is None else cfg)
+    workflow = str(unit.data.get("still_workflow", project.config.get("still_workflow", "qwen_edit_v1")))
     return still_ad.graph(
         images, prompt, seed, f"cooker/{unit.id}_{state}",
-        size=size, loras=loras, denoise=float(denoise), lightning=bool(lightning), cfg=cfg,
+        size=size, loras=loras, denoise=float(denoise), steps=steps, cfg=cfg,
+        lightning=lightning, workflow=workflow, project=project,
     )
 
 
@@ -141,15 +212,17 @@ def _build_default_take_graph(project, unit, seed: int = 1) -> dict:
         if c.get("video_lora"):
             loras.append((c["video_lora"], float(c.get("video_lora_strength", 0.75))))
     prompt = " ".join(str(t.get("prompt", "")).split())
+    from . import recipes
+    i2v_models = recipes.resolve_models(project, "i2v", i2v.MODELS)
     if t.get("end"):
         guides = [(f"fk_{unit.id}_end.png", t.get("end_at", -1), t.get("end_strength", 0.8))]
         return i2v.guided_graph(
             image, guides, prompt, neg, seed, f"cooker/{unit.id}", frames, fps,
-            strength=float(t.get("strength", 0.7)), loras=loras,
+            strength=float(t.get("strength", 0.7)), models=i2v_models, loras=loras,
         )
     return i2v.graph(
         image, prompt, neg, seed, f"cooker/{unit.id}", frames, fps,
-        strength=float(t.get("strength", 0.7)), loras=loras,
+        strength=float(t.get("strength", 0.7)), models=i2v_models, loras=loras,
     )
 
 
@@ -207,6 +280,10 @@ def load_custom_workflow(project, unit, kind: str, *, seed: int, prefix: str) ->
             inputs["noise_seed"] = int(seed)
         if "filename_prefix" in inputs and isinstance(inputs["filename_prefix"], str):
             inputs["filename_prefix"] = prefix
+        if "cfg" in inputs and inputs["cfg"] is None:
+            inputs["cfg"] = 1.0
+        if "steps" in inputs and inputs["steps"] is None:
+            inputs["steps"] = 4
     out_node = _find_output_node(graph, kind)
     return graph, out_node
 
@@ -263,7 +340,12 @@ def stage_files(project, shot_id: str, stage: str | None = None) -> list[dict]:
         add("C5", f"{u.id} ComfyUI still workflow", wf_still["path"], kind="workflow",
             extra={"unit": u.id, "workflow_kind": "still", "custom": wf_still["custom"]})
         add("C5", f"{u.id} shot card (shot.yaml)", u.folder / "shot.yaml", kind="yaml")
-        for ref in (u.data.get("still_refs") or []):
+        raw_refs = u.data.get("still_refs") or []
+        if isinstance(raw_refs, dict):
+            ref_list = [r for vals in raw_refs.values() for r in (vals if isinstance(vals, list) else [vals]) if r]
+        else:
+            ref_list = [r for r in raw_refs if r]
+        for ref in ref_list:
             add("C5", f"{u.id} still ref ({Path(ref).name})", ref, kind="image")
         pres = u.data.get("still_preserve") or {}
         if isinstance(pres, dict):

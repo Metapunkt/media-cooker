@@ -92,10 +92,11 @@ def stop_all(rt, by):
     return cancelled, stop.everything()
 
 
-def wait(rt, job_id, follow=None, poll=0.5):
-    """Block until the job ends; follow(text) receives its log as it grows."""
-    if follow and not worker_running(rt):
+def wait(rt, job_id, follow=None, poll=0.5, timeout=None):
+    """Block until the job ends (or `timeout` seconds elapse if set); follow(text) receives its log as it grows."""
+    if not worker_running(rt):
         ensure_worker(rt)
+    deadline = (time.monotonic() + float(timeout)) if timeout and float(timeout) > 0 else None
     pos = 0
     while True:
         job = get(rt, job_id)
@@ -110,6 +111,8 @@ def wait(rt, job_id, follow=None, poll=0.5):
             if chunk:
                 follow(chunk)
         if job["status"] not in ACTIVE:
+            return job
+        if deadline is not None and time.monotonic() >= deadline:
             return job
         time.sleep(poll)
 
@@ -224,12 +227,20 @@ def _run(rt, job):
                                 stdin=subprocess.DEVNULL, env=env, cwd=root, start_new_session=True)
         _update(rt, job["id"], pid=proc.pid)
         cancelled = False
-        while proc.poll() is None:
-            if not cancelled and get(rt, job["id"])["status"] == "cancelling":
-                cancelled = True
-                os.killpg(proc.pid, signal.SIGTERM)
-                stop.everything()
-            time.sleep(0.5)
+        try:
+            while proc.poll() is None:
+                if not cancelled and get(rt, job["id"])["status"] == "cancelling":
+                    cancelled = True
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    stop.everything()
+                time.sleep(0.5)
+        finally:
+            # Reap any lingering child processes (e.g. headless Blender) in the job runner's process group.
+            if proc.returncode != 0 and hasattr(os, "killpg"):
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
     status = "cancelled" if cancelled else ("done" if proc.returncode == 0 else "failed")
     data = json.loads(result.read_text()) if result.is_file() else None
     result.unlink(missing_ok=True)
