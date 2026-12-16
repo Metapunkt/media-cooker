@@ -14,6 +14,11 @@ from pathlib import Path
 
 from . import datasets, decisions, gates, guards, jobs, proposals as proposals_mod, shots, songs
 from .project import find
+import importlib as _importlib
+from . import runtime as _runtime_mod
+if not hasattr(_runtime_mod.Runtime, "auto_reroll"):
+    _importlib.reload(_runtime_mod)
+    _importlib.reload(guards)
 from .runtime import ClaimError, Runtime, actor_default, is_direct_director, is_director
 
 __all__ = ["project", "status", "shot_get", "shot_set", "media", "where", "approve", "log", "conform", "claim",

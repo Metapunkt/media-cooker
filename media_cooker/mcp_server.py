@@ -9,14 +9,23 @@ from .harness import route
 
 _PKG_ROOT = Path(__file__).resolve().parent
 _RELOAD_ORDER = (
+    "media_cooker.project",
+    "media_cooker.runtime",
+    "media_cooker.comfy",
+    "media_cooker.recipes",
     "media_cooker.guards",
     "media_cooker.decisions",
     "media_cooker.gates",
     "media_cooker.proposals",
+    "media_cooker.workspace",
+    "media_cooker.blocking",
     "media_cooker.preflight",
     "media_cooker.review",
     "media_cooker.adapters.still",
-    "media_cooker.adapters.takes",
+    "media_cooker.adapters.i2v",
+    "media_cooker.adapters.talk",
+    "media_cooker.stills",
+    "media_cooker.takes",
     "media_cooker.approval_web",
     "media_cooker.api",
 )
