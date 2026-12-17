@@ -6,7 +6,9 @@ Manifest keys:
   edit_blend: absolute path to save edit.blend
   fps: int
   size: [w, h]
-  clips: [{"unit": str, "path": str}, ...]
+  clips: [{"unit": str, "shot": str, "path": str}, ...]
+  cards: optional {"title": {...}, "intertitles": [{"before": shot, ...}], "end_card": {...}}
+  audio: optional absolute path to project score WAV
   render_out: optional absolute path to render MP4
   excerpt_seconds: optional float (render only the first N seconds)
 """
@@ -23,6 +25,9 @@ def _configure_render(scene, fps, size, out_path):
     scene.render.resolution_x, scene.render.resolution_y = int(size[0]), int(size[1])
     scene.render.resolution_percentage = 100
     scene.render.use_sequencer = True
+    # Keep Standard view transform so AgX does not shift graded clips or cards
+    scene.view_settings.view_transform = "Standard"
+    scene.view_settings.look = "None"
     if out_path:
         scene.render.filepath = str(out_path)
         scene.render.image_settings.file_format = "FFMPEG"
@@ -30,6 +35,25 @@ def _configure_render(scene, fps, size, out_path):
         scene.render.ffmpeg.codec = "H264"
         scene.render.ffmpeg.constant_rate_factor = "MEDIUM"
         scene.render.ffmpeg.audio_codec = "AAC"
+
+
+def _add_card(strips, name, cfg, frame_start, fps):
+    """Place a black color strip + centered text strip on VSE channels 2 and 3."""
+    dur = max(1, int(round(float(cfg.get("seconds", 3.0)) * fps)))
+    bg = strips.new_effect(
+        name=f"{name}_bg", type="COLOR", channel=2,
+        frame_start=frame_start, frame_end=frame_start + dur,
+    )
+    bg.color = (0.0, 0.0, 0.0)
+    txt = strips.new_effect(
+        name=f"{name}_txt", type="TEXT", channel=3,
+        frame_start=frame_start, frame_end=frame_start + dur,
+    )
+    txt.text = str(cfg.get("text") or "")
+    txt.font_size = float(cfg.get("font_size", 42))
+    txt.location = (0.5, 0.5)
+    txt.blend_type = "ALPHA_OVER"
+    return dur
 
 
 def main():
@@ -51,20 +75,42 @@ def main():
     size = manifest.get("size", [1280, 720])
     _configure_render(scene, fps, size, manifest.get("render_out"))
 
+    cards = manifest.get("cards") or {}
+    intertitles = {str(it.get("before")): it for it in (cards.get("intertitles") or []) if isinstance(it, dict) and it.get("before")}
+
     frame = 1
     placed = 0
+    if isinstance(cards.get("title"), dict) and cards["title"].get("text"):
+        frame += _add_card(strips, "title_card", cards["title"], frame, fps)
+
     for clip in manifest.get("clips", []):
+        shot_id = str(clip.get("shot") or clip.get("unit"))
+        if shot_id in intertitles:
+            frame += _add_card(strips, f"intertitle_{shot_id}", intertitles.pop(shot_id), frame, fps)
         p = Path(clip["path"])
         if not p.is_file():
             continue
         movie = strips.new_movie(name=str(clip["unit"]), filepath=str(p), channel=2, frame_start=frame)
         dur = max(1, int(movie.frame_final_duration))
-        try:
-            strips.new_sound(name=f"{clip['unit']}_audio", filepath=str(p), channel=1, frame_start=frame)
-        except Exception:
-            pass
+        if not manifest.get("audio"):
+            try:
+                strips.new_sound(name=f"{clip['unit']}_audio", filepath=str(p), channel=1, frame_start=frame)
+            except Exception:
+                pass
         frame += dur
         placed += 1
+
+    if isinstance(cards.get("end_card"), dict) and cards["end_card"].get("text"):
+        frame += _add_card(strips, "end_card", cards["end_card"], frame, fps)
+        hold_s = float(cards["end_card"].get("hold_black_seconds", 0.0) or 0.0)
+        if hold_s > 0:
+            hold_f = max(1, int(round(hold_s * fps)))
+            bg = strips.new_effect(name="end_black_hold", type="COLOR", channel=2, frame_start=frame, frame_end=frame + hold_f)
+            bg.color = (0.0, 0.0, 0.0)
+            frame += hold_f
+
+    if manifest.get("audio") and Path(manifest["audio"]).is_file():
+        strips.new_sound(name="project_score", filepath=str(manifest["audio"]), channel=1, frame_start=1)
 
     scene.frame_start = 1
     total_end = max(1, frame - 1)

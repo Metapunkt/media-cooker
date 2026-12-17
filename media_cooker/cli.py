@@ -422,11 +422,36 @@ def cmd_conform(p, a):
 
 
 def cmd_cut(p, a):
-    res = api.cut(p, render=bool(a.render), excerpt=a.excerpt, out=a.out, by=a.by)
+    res = api.cut(p, render=bool(a.render), excerpt=a.excerpt, out=a.out, audio=getattr(a, "audio", None), by=a.by)
     if not a.json:
         print(f"cut: {res['edit_blend']} ({len(res['strips'])} strip(s))")
         if res.get("rendered"):
             print(f"rendered: {res['rendered']}")
+    return res
+
+
+def cmd_score(p, a):
+    seeds = [int(s) for s in a.seeds.split(",") if s.strip()] if a.seeds else None
+    res = api.score(
+        p, tags=a.tags, duration=a.duration, seeds=seeds, name=a.name,
+        lyrics=a.lyrics, bpm=a.bpm, keyscale=a.keyscale, steps=a.steps, by=a.by,
+    )
+    if not a.json:
+        for f in res["files"]:
+            print(f"score: {f}")
+    return res
+
+
+def cmd_deliver(p, a):
+    res = api.deliver(
+        p, input_path=a.input, audio=a.audio, out=a.out,
+        grain=a.grain, upscale=a.upscale, target_lufs=a.target_lufs, true_peak=a.true_peak, crf=a.crf, by=a.by,
+    )
+    if not a.json:
+        print(f"delivered: {res['output']}")
+        ld = res.get("loudness")
+        if ld:
+            print(f"loudness: I={ld['integrated_lufs']} LUFS, LRA={ld['lra_lu']} LU, TP={ld['true_peak_dbfs']} dBFS")
     return res
 
 
@@ -761,7 +786,26 @@ def parser():
     s = cmd("cut", cmd_cut, "build edit.blend from conformed strips and optionally render a C8 excerpt or full cut")
     s.add_argument("--render", action="store_true", help="render the cut to MP4 after building edit.blend")
     s.add_argument("--excerpt", type=float, help="render only the first N seconds of the cut (e.g. 30)")
+    s.add_argument("--audio", help="optional score WAV path to lay on VSE audio channel 1")
     s.add_argument("--out", help="custom output MP4 path when --render is set")
+    s = cmd("score", cmd_score, "generate instrumental film score candidates via ACE-Step 1.5 turbo (ComfyUI)")
+    s.add_argument("--tags", "--prompt", dest="tags", help="musical style/instrumentation tags")
+    s.add_argument("--duration", type=float, help="score length in seconds (default 30)")
+    s.add_argument("--seeds", help="comma-separated seeds, e.g. 1,2,3 (max 4)")
+    s.add_argument("--name", default="score", help="output filename stem under music/")
+    s.add_argument("--lyrics", help="optional lyrics (default: [instrumental])")
+    s.add_argument("--bpm", type=int, help="optional tempo in BPM")
+    s.add_argument("--keyscale", help="optional musical key/scale")
+    s.add_argument("--steps", type=int, help="sampling steps (default 8 for turbo)")
+    s = cmd("deliver", cmd_deliver, "master a rendered cut with optional grain, upscale, and EBU R128 loudness check")
+    s.add_argument("--input", help="input cut MP4 (default: edit/<edit>_cut.mp4)")
+    s.add_argument("--audio", help="optional WAV score/mix to mux into the master")
+    s.add_argument("--out", help="output master MP4 path")
+    s.add_argument("--grain", type=int, default=6, help="temporal film grain strength (0 to disable, default 6)")
+    s.add_argument("--upscale", type=float, default=1.0, help="Lanczos scale factor before grain (e.g. 2)")
+    s.add_argument("--target-lufs", type=float, default=-16.0, help="integrated loudness target in LUFS (default -16)")
+    s.add_argument("--true-peak", type=float, default=-1.0, help="true peak ceiling in dBTP (default -1)")
+    s.add_argument("--crf", type=int, default=17, help="H.264 CRF quality (default 17)")
 
     s = cmd("claim", cmd_claim, "drive a shot yourself; agents cannot change a shot the director has claimed")
     s.add_argument("shot")

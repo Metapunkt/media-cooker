@@ -23,7 +23,19 @@ def collect_clips(project) -> list[dict]:
     return clips
 
 
-def build(project, *, render: bool = False, excerpt: float | None = None, out: str | Path | None = None) -> dict:
+def _cut_config(project) -> dict:
+    """Read optional declarative cut config (title, intertitles, end_card, audio) from edit/cut.yaml or project.yaml."""
+    import yaml
+    cfg = dict(project.config.get("cut") or {})
+    cut_yaml = project.root / "edit" / "cut.yaml"
+    if cut_yaml.is_file():
+        loaded = yaml.safe_load(cut_yaml.read_text(encoding="utf-8")) or {}
+        if isinstance(loaded, dict):
+            cfg.update(loaded)
+    return cfg
+
+
+def build(project, *, render: bool = False, excerpt: float | None = None, out: str | Path | None = None, audio: str | Path | None = None) -> dict:
     """Assemble edit.blend from conformed strips and optionally render an excerpt or full cut via headless Blender."""
     rt = Runtime(project)
     sessions = rt.edit_sessions()
@@ -49,11 +61,22 @@ def build(project, *, render: bool = False, excerpt: float | None = None, out: s
             suffix = f"_excerpt_{int(round(float(excerpt)))}s" if excerpt else "_cut"
             render_path = blend_path.parent / f"{blend_path.stem}{suffix}.mp4"
 
+    cut_cfg = _cut_config(project)
+    raw_audio = audio or cut_cfg.get("audio")
+    audio_abs = None
+    if raw_audio:
+        ap = Path(raw_audio)
+        ap = ap if ap.is_absolute() else (project.root / ap)
+        if ap.is_file():
+            audio_abs = str(ap.resolve())
+    cards = {k: cut_cfg[k] for k in ("title", "intertitles", "end_card") if k in cut_cfg}
     manifest = {
         "edit_blend": str(blend_path),
         "fps": int(project.config.get("fps", 24)),
         "size": list(project.config.get("working_size", [1280, 720])),
-        "clips": [{"unit": c["unit"], "path": c["path"]} for c in clips],
+        "clips": [{"unit": c["unit"], "shot": c["shot"], "path": c["path"]} for c in clips],
+        "cards": cards or None,
+        "audio": audio_abs,
         "render_out": str(render_path) if render_path else None,
         "excerpt_seconds": float(excerpt) if excerpt else None,
     }

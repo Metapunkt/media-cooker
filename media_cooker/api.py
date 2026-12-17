@@ -723,12 +723,40 @@ def conform(p, shot, by=None):
     return out
 
 
-def cut(p, *, render: bool = False, excerpt: float | None = None, out: str | None = None, by=None):
+def cut(p, *, render: bool = False, excerpt: float | None = None, out: str | None = None, audio: str | None = None, by=None):
     """Build edit.blend from conformed shot strips and optionally render an excerpt or full cut (C8)."""
     from . import cut as cut_mod
     who = by or actor_default()
-    res = cut_mod.build(p, render=render, excerpt=excerpt, out=out)
+    res = cut_mod.build(p, render=render, excerpt=excerpt, out=out, audio=audio)
     Runtime(p).emit("cut", who, edit_blend=res["edit_blend"], rendered=res.get("rendered"), strips=len(res["strips"]))
+    return res
+
+
+def score(p, *, tags: str | None = None, duration: float | None = None, seeds: list[int] | None = None,
+          name: str = "score", lyrics: str | None = None, bpm: int | None = None, keyscale: str | None = None,
+          steps: int | None = None, by=None):
+    """Generate instrumental film score candidates under music/ using ACE-Step 1.5 turbo (YuE2 untouched for songs)."""
+    from . import film_score
+    who = by or actor_default()
+    res = film_score.generate(
+        p, tags=tags, duration=duration, seeds=seeds, name=name,
+        lyrics=lyrics, bpm=bpm, keyscale=keyscale, steps=steps,
+    )
+    Runtime(p).emit("score", who, files=res["files"], duration=res["duration"], model=res["model"])
+    return res
+
+
+def deliver(p, *, input_path: str | None = None, audio: str | None = None, out: str | None = None,
+            grain: int = 6, upscale: float = 1.0, target_lufs: float = -16.0, true_peak: float = -1.0,
+            crf: int = 17, by=None):
+    """Master a rendered cut with optional grain, Lanczos upscale, and linear EBU R128 loudness check."""
+    from . import deliver as deliver_mod
+    who = by or actor_default()
+    res = deliver_mod.master(
+        p, input_path=input_path, audio_path=audio, out_path=out,
+        grain=grain, upscale=upscale, target_lufs=target_lufs, true_peak=true_peak, crf=crf,
+    )
+    Runtime(p).emit("deliver", who, output=res["output"], loudness=res.get("loudness"))
     return res
 
 
