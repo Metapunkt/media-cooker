@@ -8,13 +8,14 @@ from .adapters import i2v, preserve, talk
 from .comfy import Comfy
 
 STRIP = (0.0, 0.25, 0.5, 0.75, 1.0)
+INSPECT_STRIP = (0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0)
 
 
-def strip(video, out_dir, frames, fps):
+def strip(video, out_dir, frames, fps, points=STRIP):
     paths = []
-    for f in STRIP:
-        t = min(f * (frames - 1), frames - 2) / fps
-        p = out_dir / f"{video.stem}_{int(f * 100):03d}.png"
+    for f in points:
+        t = min(f * (frames - 1), max(0, frames - 2)) / fps
+        p = out_dir / f"{video.stem}_{int(round(f * 100)):03d}.png"
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{t:.3f}", "-i", str(video), "-frames:v", "1", str(p)],
                        check=True)
         paths.append(p)

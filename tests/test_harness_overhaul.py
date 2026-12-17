@@ -505,7 +505,31 @@ class HarnessOverhaul(unittest.TestCase):
         self.assertIn("board", roles)
         self.assertIn("candidate", roles)
 
-        # Rubber-stamped empty notes are rejected
+        # Self-review by steering driver (agent:cursor / agent:mcp) MUST be rejected for fit_to_show=True
+        with self.assertRaisesRegex(ValueError, "Self-review forbidden"):
+            api.review_verdict(self.p, "2.01", {
+                "file": self.p.rel(s1),
+                "orientation_note": "Subject has back to camera as blocked on the board.",
+                "orientation_ok": True,
+                "character_likeness_note": "Petite head, tapered curls, slender neck match locked back ref.",
+                "character_likeness_ok": True,
+                "costume_match_note": "Loose cream cotton-gauze shirt matches locked back reference.",
+                "costume_match_ok": True,
+                "costume_props_note": "Clean room and Outfitter Arch match shot rules.",
+                "costume_props_ok": True,
+                "photoreal_note": "Reads as a warm evening 35mm film still.",
+                "photoreal_ok": True,
+                "anatomy_note": "Single standing figure with proportional posture.",
+                "anatomy_ok": True,
+                "face_subject_note": "Back of head only, short coily hair, natural weave.",
+                "face_subject_ok": True,
+                "artifacts_note": "Clean walls and frame with no artefacts.",
+                "objects_artifacts_ok": True,
+                "defects": [],
+                "fit_to_show": True,
+            }, by="agent:cursor")
+
+        # Rubber-stamped empty notes from an independent Critic are also rejected
         with self.assertRaisesRegex(ValueError, "literal observation"):
             api.review_verdict(self.p, "2.01", {
                 "file": self.p.rel(s1),
@@ -525,7 +549,7 @@ class HarnessOverhaul(unittest.TestCase):
                 "objects_artifacts_ok": True,
                 "defects": [],
                 "fit_to_show": True,
-            }, by="agent:cursor")
+            }, by="agent:critic:test")
 
         # Submit real verdicts: s1 fails (defect), s2 passes -> s1 quarantined, sheet built from s2!
         r1 = api.review_verdict(self.p, "2.01", [
@@ -571,7 +595,7 @@ class HarnessOverhaul(unittest.TestCase):
                 "defects": [],
                 "fit_to_show": True,
             },
-        ], by="agent:cursor", model="gemini-4-neon")
+        ], by="agent:critic:test", model="gemini-4-neon")
         self.assertTrue(r1["may_present"])
         self.assertEqual(r1["action"], "present")
         self.assertEqual(r1["show"], [self.p.rel(s2)])
@@ -649,7 +673,7 @@ class HarnessOverhaul(unittest.TestCase):
                 "fit_to_show": True,
             }]
         }
-        r1 = api.review_verdict(self.p, "2.01", payload, by="agent:cursor", model="gemini-4-neon")
+        r1 = api.review_verdict(self.p, "2.01", payload, by="agent:critic:test", model="gemini-4-neon")
         self.assertEqual(r1["action"], "present")
         self.assertIsNone(r1.get("fix_hint"))
         self.assertTrue(s1.is_file())
@@ -706,7 +730,7 @@ class HarnessOverhaul(unittest.TestCase):
             "objects_artifacts_ok": True,
             "defects": [],
             "fit_to_show": True,
-        }], by="agent:cursor", model="gemini-4-neon")
+        }], by="agent:critic:test", model="gemini-4-neon")
         self.assertFalse(r_bad_costume["may_present"])
         self.assertEqual(r_bad_costume["action"], "hold")
         self.assertTrue(any("vision costume" in i for i in r_bad_costume["candidates"][0]["issues"]))
@@ -888,6 +912,32 @@ class HarnessOverhaul(unittest.TestCase):
         # Inside clipped matte (x=50) repainted green; past clip box (x=105, where wide matte was!) stays untouched blue!
         self.assertGreater(out.getpixel((50, 60))[1], 170)
         self.assertEqual(out.getpixel((105, 60)), (30, 40, 180))
+
+
+
+    def test_dense_take_inspection_grid_and_compact_hold_by_driver(self):
+        from PIL import Image
+        from media_cooker import review
+        frames = []
+        fdir = self.p.root / "shots" / "2.01" / "takes" / "_frames"
+        fdir.mkdir(parents=True, exist_ok=True)
+        for i in range(9):
+            fp = fdir / f"2.01_s1_{i:03d}.png"
+            Image.new("RGB", (640, 360), (20 + i * 20, 40, 60)).save(fp)
+            frames.append(fp)
+        grid = review._make_take_strip_image(frames)
+        self.assertEqual(grid.width, 1932)
+        self.assertGreater(grid.height, 1000)
+
+        # Compact hold MUST remain allowed by steering driver (agent:mcp)
+        s1 = self.p.root / "shots" / "2.01" / "stills" / "2.01_start_s1.png"
+        Image.new("RGB", (64, 64), (100, 120, 140)).save(s1)
+        res_hold = api.review_verdict(
+            self.p, "2.01",
+            [{"file": self.p.rel(s1), "hold": True, "defects": ["hallucinated rug on bare floor"]}],
+            by="agent:mcp", model="gemini-4-neon",
+        )
+        self.assertFalse(res_hold["may_present"])
 
 
 if __name__ == "__main__":

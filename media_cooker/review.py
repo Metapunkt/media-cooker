@@ -1005,25 +1005,61 @@ def _take_strip_frames(p, unit, video: Path) -> list[Path]:
     return takes_mod.strip(video, work, frames, fps)
 
 
+def _take_inspect_frames(p, unit, video: Path, fallback_frames: list[Path]) -> list[Path]:
+    """Extract 9-frame dense inspection sequence (0..100% every 12.5%) for take QC, falling back to 5-frame strip."""
+    from . import takes as takes_mod
+    from .adapters import i2v, talk
+    if not video.is_file() or video.stat().st_size < 1024:
+        return fallback_frames
+    work = video.parent / "_frames"
+    work.mkdir(parents=True, exist_ok=True)
+    expected = [work / f"{video.stem}_{int(round(f * 100)):03d}.png" for f in takes_mod.INSPECT_STRIP]
+    if all(f.is_file() for f in expected):
+        return expected
+    t = unit.data.get("take") or {}
+    fps = p.config.get("fps", 24)
+    try:
+        if unit.route == "talk" and t.get("audio") and (p.root / t["audio"]).is_file():
+            frames = talk.frames_for(p.root / t["audio"], fps)
+        else:
+            frames = int(t.get("frames") or i2v.frames_for(unit.data.get("duration", 2.0), fps))
+        return takes_mod.strip(video, work, frames, fps, points=takes_mod.INSPECT_STRIP)
+    except Exception:
+        return fallback_frames
+
+
 def _make_take_strip_image(frame_paths: list[Path], cell_w: int = 384):
-    """Compose labeled horizontal strip (0% | 25% | 50% | 75% | 100%) for vision QC."""
+    """Compose labeled contact grid (3x3 at 640px for 9 dense frames, or horizontal strip for <=5 frames)."""
     from PIL import Image, ImageDraw
-    labels = ("0%", "25%", "50%", "75%", "100%")
+    n = len(frame_paths)
+    cols = 3 if n > 5 else max(1, n)
+    rows = (n + cols - 1) // cols
+    eff_w = 640 if n > 5 else cell_w
+    labels = (
+        ("0%", "12%", "25%", "37%", "50%", "62%", "75%", "87%", "100%")
+        if n == 9
+        else ("0%", "25%", "50%", "75%", "100%")
+    )
     cells = []
     for fp in frame_paths:
         im = Image.open(fp).convert("RGB")
-        h = max(1, int(im.height * cell_w / max(1, im.width)))
-        cells.append(im.resize((cell_w, h), Image.LANCZOS))
+        h = max(1, int(im.height * eff_w / max(1, im.width)))
+        cells.append(im.resize((eff_w, h), Image.LANCZOS))
     ch = max(c.height for c in cells)
     gap = 6
-    strip = Image.new("RGB", (len(cells) * cell_w + (len(cells) - 1) * gap, ch + 26), (18, 18, 18))
-    d = ImageDraw.Draw(strip)
+    header = 26
+    total_w = cols * eff_w + (cols - 1) * gap
+    total_h = rows * (ch + header) + (rows - 1) * gap
+    grid = Image.new("RGB", (total_w, total_h), (18, 18, 18))
+    d = ImageDraw.Draw(grid)
     for i, c in enumerate(cells):
-        x = i * (cell_w + gap)
+        r, col = divmod(i, cols)
+        x = col * (eff_w + gap)
+        y = r * (ch + header + gap)
         lbl = labels[i] if i < len(labels) else f"#{i}"
-        d.text((x + 6, 5), lbl, fill=(255, 220, 120))
-        strip.paste(c, (x, 24))
-    return strip
+        d.text((x + 6, y + 5), lbl, fill=(255, 220, 120))
+        grid.paste(c, (x, y + header))
+    return grid
 
 
 def _check_takes_present(
@@ -2141,12 +2177,21 @@ def _build_take_inspection_packet(p, unit, entry: dict, *, open_notes: list[dict
     images = []
     if start_path and start_path.is_file():
         images.append({"role": "take_start", "path": p.rel(start_path), "abs_path": str(start_path.resolve())})
-    frame_paths = [Path(f) for f in (entry.get("_strip_frames") or []) if Path(f).is_file()]
+    base_frames = [Path(f) for f in (entry.get("_strip_frames") or []) if Path(f).is_file()]
+    frame_paths = _take_inspect_frames(p, unit, cand, base_frames)
     if frame_paths:
         strip_im = _make_take_strip_image(frame_paths)
         strip_path = _inspect_dir(p, unit.shot) / f"{cand.stem}_strip.png"
         strip_im.save(strip_path)
         images.append({"role": "take_strip", "path": p.rel(strip_path), "abs_path": str(strip_path.resolve())})
+        mid_fp = frame_paths[len(frame_paths) // 2]
+        end_fp = frame_paths[-1]
+        for role, fp in (("take_frame_mid", mid_fp), ("take_frame_end", end_fp)):
+            if fp.is_file() and all(im["abs_path"] != str(fp.resolve()) for im in images):
+                images.append({"role": role, "path": p.rel(fp), "abs_path": str(fp.resolve())})
+    for cref in _cast_look_ref_paths(p, unit):
+        if all(im["abs_path"] != str(cref.resolve()) for im in images):
+            images.append({"role": "cast_ref_look", "path": p.rel(cref), "abs_path": str(cref.resolve())})
     return {
         "file": entry["file"],
         "abs_path": str(cand.resolve()),
@@ -2904,6 +2949,42 @@ def _expand_compact_hold_verdict(
     return out
 
 
+def _is_independent_critic_actor(by: str) -> bool:
+    """Return True if actor is an independent critic/reviewer or direct human director."""
+    low = (by or "").strip().lower()
+    return (
+        low.startswith("agent:critic")
+        or low.startswith("agent:reviewer")
+        or low.startswith("critic")
+        or low.startswith("reviewer")
+        or low.startswith("director")
+    )
+
+
+def _enforce_independent_critic(p, rel: str, by: str, item: dict) -> None:
+    """Hard-block self-review bias: passing verdicts (fit_to_show=True) MUST come from an independent Critic.
+
+    Compact holds (`hold=True`) and explicit fails (`fit_to_show=False`) remain allowed by any actor
+    because quarantining a bad candidate is fail-closed.
+    """
+    if item.get("hold") is True or item.get("fit_to_show") is not True:
+        return
+    actor = (by or "").strip()
+    producer = guards.producer_of(p, rel)
+    if not _is_independent_critic_actor(actor):
+        raise ValueError(
+            f"Self-review forbidden: passing verdict (fit_to_show=true) for {rel} cannot be submitted by "
+            f"steering/producer actor {actor!r}. Spawn an independent read-only Critic subagent "
+            f"(see skills/cooker-critic/SKILL.md) and submit with by='agent:critic:<id>', or route vision "
+            f"to an independent API/local reviewer. Compact holds (hold=true) remain allowed by any actor."
+        )
+    if producer and not actor.lower().startswith("director") and actor.lower() == producer.strip().lower():
+        raise ValueError(
+            f"Self-review forbidden: verdict actor {actor!r} matches candidate producer {producer!r} for {rel}. "
+            f"Use a distinct independent Critic (by='agent:critic:<id>')."
+        )
+
+
 def submit_verdict(
     p,
     shot: str,
@@ -2961,6 +3042,7 @@ def submit_verdict(
                 item, owner, item_stage,
                 has_preserve=has_preserve, has_open_notes=bool(open_notes), has_cast_ref=has_cast_ref,
             )
+        _enforce_independent_critic(p, rel, by, item)
         _validate_agent_verdict_payload(
             item, owner, item_stage,
             has_preserve=has_preserve, has_open_notes=bool(open_notes), has_cast_ref=has_cast_ref,

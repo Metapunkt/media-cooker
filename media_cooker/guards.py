@@ -154,6 +154,15 @@ def record_provenance(project, files, *, source="cooker", kind="stills", unit_id
     return data
 
 
+def producer_of(project, rel_path: str) -> str | None:
+    """Return the actor who produced a tracked candidate, if recorded in provenance."""
+    data = _read_provenance(project)
+    rec = data.get(str(rel_path).replace("\\", "/"))
+    if isinstance(rec, dict) and rec.get("by"):
+        return str(rec["by"])
+    return None
+
+
 def check_provenance(project, unit, path, *, kind="stills") -> tuple[bool, str | None]:
     """Verify candidate came from Cooker (or director manual handoff via cooker resume) and was not tampered with."""
     data = _read_provenance(project)

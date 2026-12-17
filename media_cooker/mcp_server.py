@@ -382,7 +382,9 @@ def build_server(project_path=None):
 
         Supports both full pass/fail verdicts AND compact fail-closed holds:
         `[{"file": "s105", "hold": true, "defects": ["camera angle drifted; tumbler missing"]}]`.
-        Passing candidates (`fit_to_show: true`) require every field in `review_inspect(shot).items[].required_schema`.
+        Passing candidates (`fit_to_show: true`) MUST come from an independent read-only Critic
+        (`by="agent:critic:<id>"`, see `skill_get("cooker-critic")`) — self-review by the generating
+        steering agent (`agent:mcp`) is rejected fail-closed.
         """
         try:
             return api.review_verdict(_proj(project), shot, verdicts, by=by, model=model, finalize=finalize)
@@ -391,7 +393,11 @@ def build_server(project_path=None):
                 "status": "error",
                 "error": str(e),
                 "shot": shot,
-                "hint": f"Call review_inspect(shot={shot!r}) and follow items[].required_schema (or use compact hold: {{'file': ..., 'hold': true, 'defects': ['...']}}).",
+                "hint": (
+                    f"Call review_inspect(shot={shot!r}) and follow items[].required_schema. "
+                    "Passing verdicts (fit_to_show=true) require an independent Critic subagent (by='agent:critic:<id>', see skill_get('cooker-critic')); "
+                    "compact holds ({'file': ..., 'hold': true, 'defects': ['...']}) are allowed by any actor."
+                ),
             }
 
     @mcp.tool(annotations=_write_idem("Read or toggle auto-reroll"))
