@@ -2,8 +2,9 @@
 import json
 import os
 import signal
-import subprocess
 import urllib.request
+
+from . import compat
 
 COMFY = os.environ.get("COOKER_COMFY", "http://127.0.0.1:8188")
 
@@ -24,12 +25,9 @@ def comfy():
 
 def blender():
     """Only headless renders (-b/--background); an interactive Blender session is never touched."""
-    out = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True).stdout
     killed = []
-    for line in out.splitlines():
-        pid, _, args = line.strip().partition(" ")
-        argv = args.split()
-        if argv and os.path.basename(argv[0]).startswith("blender") and ({"-b", "--background"} & set(argv)):
+    for pid, argv in compat.processes():
+        if argv and compat.program_name(argv[0]).startswith("blender") and ({"-b", "--background"} & set(argv)):
             os.kill(int(pid), signal.SIGTERM)
             killed.append(pid)
     return f"Blender: stopped background renders {', '.join(killed)}" if killed else "Blender: no background renders"

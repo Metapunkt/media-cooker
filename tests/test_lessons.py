@@ -57,7 +57,7 @@ class FakeComfy:
 class Lessons(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="cooker_lessons_"))
-        (self.tmp / "project.yaml").write_text(CONFIG)
+        (self.tmp / "project.yaml").write_text(CONFIG, encoding="utf-8", newline="\n")
         (self.tmp / "decisions.log").touch()
         (self.tmp / "casting").mkdir()
         Image.new("RGB", (64, 64), (120, 90, 60)).save(self.tmp / "casting" / "ada.png")
@@ -65,7 +65,7 @@ class Lessons(unittest.TestCase):
             d = self.tmp / "shots" / sid
             (d / "stills").mkdir(parents=True)
             (d / "takes").mkdir()
-            (d / "shot.yaml").write_text(CARD.format(id=sid, framing=framing))
+            (d / "shot.yaml").write_text(CARD.format(id=sid, framing=framing), encoding="utf-8", newline="\n")
         self.p = Project(self.tmp)
         os.environ["COOKER_ACTOR"] = "director"
 
@@ -87,7 +87,7 @@ class Lessons(unittest.TestCase):
         self.assertNotIn("cowrie", w)
 
     def test_no_identity_fields_means_the_prompt_is_unchanged(self):
-        (self.tmp / "project.yaml").write_text(CONFIG.split("    identity:")[0])
+        (self.tmp / "project.yaml").write_text(CONFIG.split("    identity:")[0], encoding="utf-8", newline="\n")
         self.p = Project(self.tmp)
         self.assertEqual(identity.prompt(self.p, self.unit("1.02"), "She turns her head."), "She turns her head.")
 
@@ -159,14 +159,14 @@ class Lessons(unittest.TestCase):
 
     def test_close_up_is_an_edit_of_the_approved_wide_still(self):
         card = self.tmp / "shots" / "1.02" / "shot.yaml"
-        card.write_text(card.read_text() + "still_from: '1.01'\n")
+        card.write_text(card.read_text(encoding="utf-8") + "still_from: '1.01'\n", encoding="utf-8", newline="\n")
         close = self.unit("1.02")
         with self.assertRaisesRegex(gates.GateError, "C5 still approved"):
             still.from_still(self.p, close, "start")
         wide = self.tmp / "shots" / "1.01" / "stills" / "1.01_start_s2.png"
         Image.new("RGB", (32, 32), (90, 90, 90)).save(wide)
         api.approve(self.p, "C5", "shot:1.01", "two", [self.p.rel(wide)])
-        self.assertEqual(still.from_still(self.p, close, "start"), wide)
+        self.assertEqual(still.from_still(self.p, close, "start"), wide.resolve())
         self.assertIsNone(still.from_still(self.p, self.unit("1.01"), "start"))
 
     def test_inpaint_checks_boxes_and_pastes_only_changed_pixels(self):

@@ -261,9 +261,9 @@ def cmd_reviewer(p, a):
 def _load_verdict_arg(raw: str):
     text = raw.strip()
     if text.startswith("@"):
-        text = Path(text[1:]).read_text()
+        text = Path(text[1:]).read_text(encoding="utf-8")
     elif not text.startswith(("{", "[")) and Path(text).is_file():
-        text = Path(text).read_text()
+        text = Path(text).read_text(encoding="utf-8")
     return json.loads(text)
 
 
@@ -300,7 +300,7 @@ def cmd_propose(p, a):
     patch = None
     raw_patch = getattr(a, "patch", None)
     if raw_patch:
-        patch = json.loads(Path(raw_patch[1:]).read_text()) if raw_patch.startswith("@") else json.loads(raw_patch)
+        patch = json.loads(Path(raw_patch[1:]).read_text(encoding="utf-8")) if raw_patch.startswith("@") else json.loads(raw_patch)
     return api.propose(
         p, a.kind, a.summary,
         target=getattr(a, "target", "") or "",
@@ -414,7 +414,7 @@ def cmd_book(p, a):
     units = api.units_for(p, a.shot)
     Runtime(p).check(a.by, "write prompt books", units[0].shot)
     path = book.write(p, units)
-    return {"book": p.rel(path), "text": path.read_text()}
+    return {"book": p.rel(path), "text": path.read_text(encoding="utf-8")}
 
 
 def cmd_conform(p, a):
@@ -433,8 +433,8 @@ def do_block(p, a):
         print(path, flush=True)
     rows = []
     for u in units:
-        cells = [(m, f"{u.id} {m.rsplit('/', 1)[1][len(u.id) + 1:-4].replace('_', ' ')}") for m in made
-                 if m.rsplit("/", 1)[1].startswith(u.id + "_")
+        cells = [(m, f"{u.id} {Path(m).name[len(u.id) + 1:-4].replace('_', ' ')}") for m in made
+                 if Path(m).name.startswith(u.id + "_")
                  and any(m.endswith(f"_{rp}.png") for rp in req_passes)]
         rows.append((f"{u.id}  {u.data.get('framing', '')}  ({u.data.get('duration', '?')} s)", cells))
     sheet = units[0].folder / "board" / f"{units[0].shot}_board.png"
@@ -504,7 +504,7 @@ def cmd_generate(p, a):
     if in_worker():
         result = DIRECT[a.cmd](p, a)
         if os.environ.get("COOKER_RESULT"):
-            with open(os.environ["COOKER_RESULT"], "w") as f:
+            with open(os.environ["COOKER_RESULT"], "w", encoding="utf-8", newline="\n") as f:
                 json.dump(result, f, ensure_ascii=False)
         return result
     return _follow(p, a, api.submit(p, a.cmd, a.shot, job_args(a), a.by))
@@ -529,7 +529,7 @@ def _follow(p, a, job):
             from . import review as review_mod
             path = p.root / ".media-cooker" / "reviews" / f"{a.shot}.json"
             if path.is_file():
-                rev = json.loads(path.read_text())
+                rev = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             rev = None
     if isinstance(rev, dict) and rev.get("may_present") is False:
@@ -556,7 +556,7 @@ def cmd_song(p, a):
     if is_job and in_worker():
         result = songs.run(p, a.action, a.song, a.by, **opts)
         if os.environ.get("COOKER_RESULT"):
-            with open(os.environ["COOKER_RESULT"], "w") as f:
+            with open(os.environ["COOKER_RESULT"], "w", encoding="utf-8", newline="\n") as f:
                 json.dump(result, f, ensure_ascii=False)
         return result
     result = api.song(p, a.action, a.song, a.by, **opts)

@@ -123,10 +123,10 @@ def _ok_take(**overrides):
 class HarnessOverhaul(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="cooker_overhaul_"))
-        (self.tmp / "project.yaml").write_text(CONFIG)
+        (self.tmp / "project.yaml").write_text(CONFIG, encoding="utf-8", newline="\n")
         (self.tmp / "decisions.log").touch()
-        (self.tmp / "hook.py").write_text("")
-        (self.tmp / "set.blend").write_text("")
+        (self.tmp / "hook.py").write_text("", encoding="utf-8", newline="\n")
+        (self.tmp / "set.blend").write_text("", encoding="utf-8", newline="\n")
         (self.tmp / "casting").mkdir()
         Image.new("RGB", (32, 32), (100, 70, 50)).save(self.tmp / "casting" / "lola_front.png")
         Image.new("RGB", (32, 32), (40, 30, 25)).save(self.tmp / "casting" / "lola_back.png")
@@ -134,7 +134,7 @@ class HarnessOverhaul(unittest.TestCase):
         (d / "blocking").mkdir(parents=True)
         (d / "stills").mkdir()
         (d / "takes").mkdir()
-        (d / "shot.yaml").write_text(CARD)
+        (d / "shot.yaml").write_text(CARD, encoding="utf-8", newline="\n")
         board = Image.new("RGB", (64, 64), (80, 80, 80))
         ImageDraw.Draw(board).rectangle((4, 4, 24, 24), fill=(120, 120, 120))
         board.save(d / "blocking" / "2.01_start_preview.png")
@@ -197,7 +197,7 @@ class HarnessOverhaul(unittest.TestCase):
     def test_vision_unanswered_still_check_fails_closed(self):
         self._make_still(1)
         card = self.tmp / "shots" / "2.01" / "shot.yaml"
-        card.write_text(CARD + "still_checks:\n  - ask: Is there one person?\n    expect: true\n")
+        card.write_text(CARD + "still_checks:\n  - ask: Is there one person?\n    expect: true\n", encoding="utf-8", newline="\n")
         api.reviewer_config(self.p, provider="ollama", model="gemma4:26b")
 
         def fake_urlopen(req, timeout=150):
@@ -372,7 +372,7 @@ class HarnessOverhaul(unittest.TestCase):
         api.approve(self.p, "C4", "shot:2.01", "new board ok")
         fake_prev = mock.MagicMock(returncode=0, stdout=f"COOKER RENDERED {u.folder / 'blocking' / '2.01_frame_preview.png'}\n", stderr="")
         # Add states: {start: {}} so _target_files matches 2.01_start_preview.png
-        (u.folder / "shot.yaml").write_text(CARD + "blocking:\n  states:\n    start: {}\n")
+        (u.folder / "shot.yaml").write_text(CARD + "blocking:\n  states:\n    start: {}\n", encoding="utf-8", newline="\n")
         u2 = next(x for x in shots.load(self.p) if x.id == "2.01")
         fake_start = mock.MagicMock(returncode=0, stdout=f"COOKER RENDERED {preview}\n", stderr="")
         with mock.patch.object(blocking.subprocess, "run", return_value=fake_start):
@@ -411,7 +411,7 @@ class HarnessOverhaul(unittest.TestCase):
         for _ in range(guards.HOLD_STREAK_LIMIT):
             guards.record_run(self.p, [u], "stills", held=True)
         card = u.folder / "shot.yaml"
-        card.write_text(card.read_text() + "# tweaked again\n")
+        card.write_text(card.read_text(encoding="utf-8") + "# tweaked again\n", encoding="utf-8", newline="\n")
         u = next(x for x in shots.load(self.p) if x.id == "2.01")
         with self.assertRaisesRegex(gates.GateError, f"{guards.HOLD_STREAK_LIMIT} consecutive HELD"):
             guards.rounds(self.p, [u], "stills", [9])
@@ -420,7 +420,7 @@ class HarnessOverhaul(unittest.TestCase):
         api.approve(self.p, "C5", "shot:2.01", "director diagnosis: add prop ref", verdict="note", by="director")
         guards.rounds(self.p, [u], "stills", [9])
         guards.record_run(self.p, [u], "stills", held=True)
-        card.write_text(card.read_text() + "# tweaked after reset\n")
+        card.write_text(card.read_text(encoding="utf-8") + "# tweaked after reset\n", encoding="utf-8", newline="\n")
         u = next(x for x in shots.load(self.p) if x.id == "2.01")
         guards.rounds(self.p, [u], "stills", [10])
 
@@ -606,7 +606,7 @@ class HarnessOverhaul(unittest.TestCase):
 
         # cast_ref: false removes Picture 2 and flags dangling 'Picture 2' text if still present
         u_card = self.p.root / "shots" / "2.01" / "shot.yaml"
-        u_card.write_text(CARD.replace("face_visible: false", "face_visible: false\ncast_ref: false") + "  # Picture 2\n")
+        u_card.write_text(CARD.replace("face_visible: false", "face_visible: false\ncast_ref: false") + "  # Picture 2\n", encoding="utf-8", newline="\n")
         pf = api.preflight(self.p, "2.01")
         pics = pf["units"][0]["stills"][0]["pictures"]
         self.assertEqual([x["slot"] for x in pics], ["Picture 1"])
@@ -616,7 +616,7 @@ class HarnessOverhaul(unittest.TestCase):
     def test_cli_load_verdict_file_and_clean_fix_hint(self):
         from media_cooker import cli
         vf = self.tmp / "verdict.json"
-        vf.write_text(json.dumps({"candidates": [{"file": "shots/2.01/stills/2.01_start_s1.png"}]}))
+        vf.write_text(json.dumps({"candidates": [{"file": "shots/2.01/stills/2.01_start_s1.png"}]}), encoding="utf-8", newline="\n")
         loaded = cli._load_verdict_arg(f"@{vf}")
         self.assertEqual(loaded["candidates"][0]["file"], "shots/2.01/stills/2.01_start_s1.png")
 
@@ -659,7 +659,7 @@ class HarnessOverhaul(unittest.TestCase):
         # Configure subject box on shot card (left half of 64x64 frame)
         u_card = self.p.root / "shots" / "2.01" / "shot.yaml"
         u_card.write_text(
-            CARD + "\nstill_subject_pass:\n  start:\n    box: [0.0, 0.0, 0.5, 1.0]\n    crop: [0.0, 0.0, 0.65, 1.0]\n    cast_ref: back\n"
+            CARD + "\nstill_subject_pass:\n  start:\n    box: [0.0, 0.0, 0.5, 1.0]\n    crop: [0.0, 0.0, 0.65, 1.0]\n    cast_ref: back\n", encoding="utf-8", newline="\n"
         )
         board = Image.open(self.p.root / "shots" / "2.01" / "blocking" / "2.01_start_preview.png").convert("RGB")
         # s1: background changed strongly (passes global board MAD) but subject box left identical to board -> MUST FAIL subject_mad!
@@ -720,7 +720,7 @@ class HarnessOverhaul(unittest.TestCase):
                    "    box: [0.10, 0.15, 0.45, 0.95]\n"
                    "    crop: [0.05, 0.10, 0.55, 1.0]\n"
                    "    cast_ref: back\n"
-                   "    feather: 8\n"
+                   "    feather: 8\n", encoding="utf-8", newline="\n"
         )
         pf = api.preflight(self.p, "2.01")
         self.assertTrue(pf["ok"], pf)
@@ -781,7 +781,7 @@ class HarnessOverhaul(unittest.TestCase):
                    "    erode_blank: 5\n"
                    "    cast_ref: back\n"
         )
-        u_card.write_text(card_plate)
+        u_card.write_text(card_plate, encoding="utf-8", newline="\n")
         # Missing plate must fail preflight fast
         pf_miss = api.preflight(self.p, "2.01")
         self.assertFalse(pf_miss["ok"])
@@ -849,7 +849,7 @@ class HarnessOverhaul(unittest.TestCase):
                    "    crop: [0.0, 0.0, 0.80, 1.0]\n"
                    "    dilate: 3\n"
                    "    feather: 2\n"
-                   "    cast_ref: back\n"
+                   "    cast_ref: back\n", encoding="utf-8", newline="\n"
         )
         still_path = self.p.root / "shots" / "2.01" / "stills" / "2.01_start_s9.png"
         Image.new("RGB", (160, 120), (30, 40, 180)).save(still_path)

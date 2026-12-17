@@ -11,6 +11,7 @@ from pathlib import Path
 
 from . import decisions, gates, songs
 from .comfy import Comfy
+from .compat import venv_python
 
 FX = Path(__file__).resolve().parents[1] / "fx"
 DWPOSE = ("custom_nodes/comfyui_controlnet_aux/ckpts/yzd-v/DWPose/yolox_l.onnx",
@@ -20,7 +21,7 @@ DWPOSE = ("custom_nodes/comfyui_controlnet_aux/ckpts/yzd-v/DWPose/yolox_l.onnx",
 def python(p):
     cfg = (p.config.get("video") or {}).get("fx_python")
     comfy = Path((p.config.get("comfy") or {}).get("root", "")).expanduser()
-    for c in ([cfg] if cfg else []) + [comfy / v / "bin" / "python" for v in ("comfyVenv", ".venv", "venv")]:
+    for c in ([cfg] if cfg else []) + [venv_python(comfy / v) for v in ("comfyVenv", ".venv", "venv")]:
         if c and Path(c).expanduser().is_file():
             return str(Path(c).expanduser())
     raise ValueError("no Python for the beat effects: set video.fx_python in project.yaml to a Python with cv2, "
@@ -40,7 +41,7 @@ def barmap(p, unit):
     bm = song.folder / "barmap.json"
     if not bm.is_file():
         raise ValueError(f"song {sid} has no bar map: cooker song barmap {sid}")
-    return json.loads(bm.read_text())
+    return json.loads(bm.read_text(encoding="utf-8"))
 
 
 def _run(p, script, args):
@@ -72,7 +73,7 @@ def keypoints(p, take):
     found = sorted((comfy.root / "output" / "cooker").glob(f"kps_{take.stem}_*.json"), key=lambda f: f.stat().st_mtime)
     if not found:
         raise RuntimeError("DWPose saved no keypoints")
-    cache.write_text(found[-1].read_text())
+    cache.write_text(found[-1].read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
     return cache
 
 

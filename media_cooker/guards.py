@@ -124,7 +124,7 @@ def _read_provenance(project) -> dict:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -150,7 +150,7 @@ def record_provenance(project, files, *, source="cooker", kind="stills", unit_id
             "by": by,
             "time": now,
         }
-    _provenance_path(project).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    _provenance_path(project).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     return data
 
 
@@ -195,7 +195,7 @@ def clear_hold_streak(project, unit_ids, kind: str | None = None):
     if not path.is_file():
         return
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return
     if not isinstance(data, dict):
@@ -211,13 +211,13 @@ def clear_hold_streak(project, unit_ids, kind: str | None = None):
                 data[key]["hold_streak"] = 0
                 changed = True
     if changed:
-        path.write_text(json.dumps(data, indent=2) + "\n")
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 def record_run(project, units, kind, held=False, *, voided=False):
     path = _run_state_path(project)
     try:
-        data = json.loads(path.read_text()) if path.is_file() else {}
+        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     except Exception:
         data = {}
     checkpoint = {"block": "C4", "stills": "C5", "takes": "C7"}.get(kind)
@@ -242,7 +242,7 @@ def record_run(project, units, kind, held=False, *, voided=False):
             "hold_streak": streak,
             "time": time.time(),
         }
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 def reroll_status(project, unit, kind: str) -> dict:
@@ -254,7 +254,7 @@ def reroll_status(project, unit, kind: str) -> dict:
     t0 = _since(project, unit, checkpoint, records) if checkpoint else 0.0
     state_path = _run_state_path(project)
     try:
-        run_state = json.loads(state_path.read_text()) if state_path.is_file() else {}
+        run_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
     except Exception:
         run_state = {}
     prev = run_state.get(f"{kind}:{unit.id}") or {}
@@ -285,7 +285,7 @@ def rounds(project, units, kind, seeds=None):
     records = decisions.read(project)
     state_path = _run_state_path(project)
     try:
-        run_state = json.loads(state_path.read_text()) if state_path.is_file() else {}
+        run_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
     except Exception:
         run_state = {}
     for u in units:

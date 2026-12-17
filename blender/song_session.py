@@ -10,7 +10,7 @@ import bpy
 
 
 def build(spec_path, out):
-    s = json.load(open(spec_path))
+    s = json.load(open(spec_path, encoding="utf-8"))
     scene = bpy.context.scene
     scene.name = s.get("title") or "Song"
     scene.render.fps = int(s["fps"])

@@ -52,7 +52,7 @@ def setup_grey(target_scene=None):
 
 def main():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    manifest = json.loads(Path(argv[argv.index("--manifest") + 1]).read_text())
+    manifest = json.loads(Path(argv[argv.index("--manifest") + 1]).read_text(encoding="utf-8"))
 
     spec = importlib.util.spec_from_file_location("cooker_hook", manifest["hook"])
     hook = importlib.util.module_from_spec(spec)

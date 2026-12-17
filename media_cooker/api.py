@@ -12,7 +12,7 @@ import json
 import shutil
 from pathlib import Path
 
-from . import datasets, decisions, gates, guards, jobs, proposals as proposals_mod, shots, songs
+from . import compat, datasets, decisions, gates, guards, jobs, proposals as proposals_mod, shots, songs
 from .project import find
 import importlib as _importlib
 from . import runtime as _runtime_mod
@@ -60,7 +60,7 @@ def _review_hold(p, shot, stage=None):
     if not path.is_file():
         return None
     try:
-        rep = json.loads(path.read_text())
+        rep = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
     if not isinstance(rep, dict) or rep.get("may_present") is not False:
@@ -336,12 +336,12 @@ def shot_set(p, unit, key, value, by=None, expect=None, *, expected_rev=None):
         text = _keep_layout(raw.decode(), buf.getvalue()).encode()
         tmp = path.with_suffix(".yaml.tmp")
         tmp.write_bytes(text)
-        tmp.replace(path)
+        compat.replace(tmp, path)
         new_hash = _hash(text)
         if key == "camera" or key == "blocking" or key.startswith(("camera.", "blocking.")):
             dirty = p.root / ".media-cooker" / "tmp" / f"block_dirty_{u.shot}"
             dirty.parent.mkdir(parents=True, exist_ok=True)
-            dirty.write_text(u.id)
+            dirty.write_text(u.id, encoding="utf-8", newline="\n")
         if is_direct_director(by) and (top_key in AGENT_LOCKED_SHOT_KEYS or last in AGENT_LOCKED_SHOT_KEYS):
             fresh_units = units_for(p, u.shot)
             s4 = gates.state(p, "C4", fresh_units[0])
@@ -422,7 +422,7 @@ def job_outcome(p, job):
     detail = ""
     logf = p.root / job["log"] if job.get("log") else None
     if logf is not None and logf.is_file():
-        with open(logf, errors="replace") as f:
+        with open(logf, errors="replace", encoding="utf-8") as f:
             head = f.read(8000)
             f.seek(0, 2)
             if f.tell() > 8000:
@@ -515,7 +515,7 @@ def comfy_saved(p, shot, project_files):
             continue
         same = known.get(_digest(f))
         rows.append({
-            "path": str(f.resolve().relative_to(root.resolve())),
+            "path": f.resolve().relative_to(root.resolve()).as_posix(),
             "same_as": same,
             "note": (f"Already in the shot as {same}." if same
                      else "Saved by ComfyUI and not copied into the shot, so it was not presented."),
@@ -539,7 +539,7 @@ def media(p, shot):
     sheet_index = folder / "stills" / f"{units[0].shot}_stills.json"
     if sheet_index.is_file():
         import json
-        index = {path: int(n) for n, path in json.loads(sheet_index.read_text()).items()}
+        index = {path: int(n) for n, path in json.loads(sheet_index.read_text(encoding="utf-8")).items()}
     out = {"shot": units[0].shot, "units": [u.id for u in units], "board": [], "stills": [], "takes": [],
            "sheets": {k: p.rel(v) for k, v in (("board", folder / "board" / f"{units[0].shot}_board.png"),
                                                  ("stills", folder / "stills" / f"{units[0].shot}_stills.png"))
@@ -805,7 +805,7 @@ def review_inspect(p, shot):
     rep = None
     if path.is_file():
         try:
-            cached = json.loads(path.read_text())
+            cached = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(cached, dict) and (cached.get("agent_review_requests") or cached.get("pending_agent_vision")):
                 rep = cached
         except (OSError, json.JSONDecodeError):
@@ -1152,7 +1152,7 @@ def job(p, job_id, *, tail=0, wait_sec=0.0):
     out = dict(j)
     log_path = p.root / j.get("log", f".media-cooker/jobs/{job_id}.log")
     if log_path.is_file():
-        lines = log_path.read_text(errors="replace").splitlines()
+        lines = log_path.read_text(errors="replace", encoding="utf-8").splitlines()
         out["log_tail"] = "\n".join(lines[-int(tail):])
     else:
         out["log_tail"] = ""

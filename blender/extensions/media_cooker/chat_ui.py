@@ -35,7 +35,7 @@ def write_snapshot(context):
     d = root / ".media-cooker" / "tmp"
     d.mkdir(parents=True, exist_ok=True)
     path = d / "scene.json"
-    path.write_text(json.dumps(scene_snapshot(context)))
+    path.write_text(json.dumps(scene_snapshot(context)), encoding="utf-8", newline="\n")
     return str(path)
 
 
@@ -391,7 +391,7 @@ def _load_session(sid):
         return
     title = sid
     msgs = []
-    for line in f.read_text().splitlines():
+    for line in f.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         row = json.loads(line)
@@ -438,7 +438,7 @@ def project_model():
     if root is None:
         return ""
     try:
-        lines = (root / "project.yaml").read_text().splitlines()
+        lines = (root / "project.yaml").read_text(encoding="utf-8").splitlines()
     except OSError:
         return ""
     in_ollama = False

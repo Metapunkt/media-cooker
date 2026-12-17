@@ -1870,7 +1870,7 @@ def _load_agent_verdicts(p, shot: str) -> dict:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
@@ -1879,7 +1879,7 @@ def _load_agent_verdicts(p, shot: str) -> dict:
 def _save_agent_verdicts(p, shot: str, data: dict) -> Path:
     path = _verdict_store_path(p, shot)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     return path
 
 
@@ -2859,7 +2859,7 @@ def submit_verdict(
     prev_path = p.root / ".media-cooker" / "reviews" / f"{shot_id}.json"
     if prev_path.is_file():
         try:
-            prev = json.loads(prev_path.read_text())
+            prev = json.loads(prev_path.read_text(encoding="utf-8"))
             if prev.get("action") == "inspect_required":
                 for c in prev.get("candidates") or []:
                     fp = p.root / c["file"]
@@ -2926,7 +2926,7 @@ def submit_verdict(
                     if sheet.is_file():
                         hold_dir.mkdir(parents=True, exist_ok=True)
                         sheet.replace(hold_dir / f"held_{sheet.name}")
-                    (out_dir / f"{shot_id}_stills.json").write_text("{}\n")
+                    (out_dir / f"{shot_id}_stills.json").write_text("{}\n", encoding="utf-8", newline="\n")
                     report["sheet"] = None
                 else:
                     show_set = set(report.get("show") or [])
@@ -2973,7 +2973,7 @@ def write_report(project, report: dict) -> Path:
     shot = report["shot"]
     dest = project.root / ".media-cooker" / "reviews" / f"{shot}.json"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    dest.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     return dest
 
 

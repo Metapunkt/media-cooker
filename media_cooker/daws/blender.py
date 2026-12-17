@@ -28,7 +28,7 @@ def _blender(project, *args):
 
 def build(project, session, path):
     spec = Path(path).with_suffix(".build.json")
-    spec.write_text(json.dumps(session | {"fps": project.config.get("fps", 24)}))
+    spec.write_text(json.dumps(session | {"fps": project.config.get("fps", 24)}), encoding="utf-8", newline="\n")
     try:
         _blender(project, "build", str(spec), str(path))
     finally:

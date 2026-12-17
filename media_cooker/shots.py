@@ -40,7 +40,7 @@ def load(project):
     if not project.shots_dir.is_dir():
         return units
     for path in sorted(project.shots_dir.glob("*/shot.yaml"), key=lambda p: [int(x) if x.isdigit() else x for x in p.parent.name.split(".")]):
-        data = yaml.safe_load(path.read_text()) or {}
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         sid = str(data.get("id", path.parent.name))
         cast = tuple(data.get("cast", ()))
         subs = data.get("coverage") or []

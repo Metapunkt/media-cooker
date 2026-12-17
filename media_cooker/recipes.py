@@ -70,7 +70,7 @@ def load(name: str, project=None) -> dict:
     candidates.append(BUILTIN_DIR / f"{stem}.json")
     for path in candidates:
         if path.is_file():
-            data = json.loads(path.read_text())
+            data = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise ValueError(f"recipe {path} must be a JSON object")
             data.setdefault("name", stem)

@@ -113,7 +113,7 @@ def _build_sheet(project, units, out_dir, show_only=None, cell_w=480, max_cols=4
         sheets.grid(rows, sheet, title=f"{units[0].shot} stills: pick one number per row", cell_w=cell_w, max_cols=max_cols)
     elif sheet.is_file():
         sheet.unlink()
-    (out_dir / f"{units[0].shot}_stills.json").write_text(json.dumps(index, indent=1) + "\n")
+    (out_dir / f"{units[0].shot}_stills.json").write_text(json.dumps(index, indent=1) + "\n", encoding="utf-8", newline="\n")
     return sheet if sheet.is_file() else None, index
 
 
@@ -167,7 +167,7 @@ def run(project, units, seeds, sheet_only=False):
                 guards.record_provenance(project, paths, source="cooker", kind="stills", unit_id=u.id)
                 made_now.extend(paths)
                 if prompt:
-                    (out_dir / f"{u.id}_{state}_prompt.txt").write_text(prompt + "\n")
+                    (out_dir / f"{u.id}_{state}_prompt.txt").write_text(prompt + "\n", encoding="utf-8", newline="\n")
     if comfy:
         comfy.free(unload=True)
 
@@ -191,7 +191,7 @@ def run(project, units, seeds, sheet_only=False):
                 hold_dir = out_dir / "_hold"
                 hold_dir.mkdir(parents=True, exist_ok=True)
                 sheet.replace(hold_dir / f"pending_{sheet.name}")
-            (out_dir / f"{units[0].shot}_stills.json").write_text("{}\n")
+            (out_dir / f"{units[0].shot}_stills.json").write_text("{}\n", encoding="utf-8", newline="\n")
             return None, {}, report
         held = not bool(report.get("may_present"))
         guards.record_run(project, units, "stills", held=held, voided=bool(seeds and not made_now))
@@ -212,7 +212,7 @@ def run(project, units, seeds, sheet_only=False):
             if sheet.is_file():
                 hold_dir.mkdir(parents=True, exist_ok=True)
                 sheet.replace(hold_dir / f"held_{sheet.name}")
-            (out_dir / f"{units[0].shot}_stills.json").write_text("{}\n")
+            (out_dir / f"{units[0].shot}_stills.json").write_text("{}\n", encoding="utf-8", newline="\n")
             return None, {}, report
         show_set = set(report.get("show") or [])
         sheet_out, index = _build_sheet(project, units, out_dir, show_only=show_set or None, cell_w=640, max_cols=2)

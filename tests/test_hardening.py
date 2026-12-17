@@ -105,7 +105,7 @@ class FakeComfy:
 class Hardening(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="cooker_harden_"))
-        (self.tmp / "project.yaml").write_text(CONFIG)
+        (self.tmp / "project.yaml").write_text(CONFIG, encoding="utf-8", newline="\n")
         (self.tmp / "decisions.log").touch()
         (self.tmp / "casting").mkdir()
         Image.new("RGB", (32, 32), (100, 70, 50)).save(self.tmp / "casting" / "lola_front.png")
@@ -115,7 +115,7 @@ class Hardening(unittest.TestCase):
             (d / "blocking").mkdir(parents=True)
             (d / "stills").mkdir()
             (d / "takes").mkdir()
-            (d / "shot.yaml").write_text(card)
+            (d / "shot.yaml").write_text(card, encoding="utf-8", newline="\n")
             board = Image.new("RGB", (64, 64), (80, 80, 80))
             ImageDraw.Draw(board).rectangle((4, 4, 24, 24), fill=(120, 120, 120))
             board.save(d / "blocking" / f"{sid}_start_preview.png")
@@ -159,7 +159,7 @@ class Hardening(unittest.TestCase):
 
     def test_back_view_without_back_ref_stages_only_board(self):
         # Remove back reference; still must NOT fall back to front portrait!
-        (self.tmp / "project.yaml").write_text(CONFIG.replace("      back: casting/lola_back.png\n", ""))
+        (self.tmp / "project.yaml").write_text(CONFIG.replace("      back: casting/lola_back.png\n", ""), encoding="utf-8", newline="\n")
         self.p = Project(self.tmp)
         u = self.unit("2.01")
         comfy = FakeComfy()
@@ -171,7 +171,7 @@ class Hardening(unittest.TestCase):
 
     def test_front_view_keeps_front_portrait_and_canon(self):
         card = self.tmp / "shots" / "2.01" / "shot.yaml"
-        card.write_text(CARD_BACK.replace("face_visible: false", "face_visible: true"))
+        card.write_text(CARD_BACK.replace("face_visible: false", "face_visible: true"), encoding="utf-8", newline="\n")
         u = self.unit("2.01")
         comfy = FakeComfy()
         render = u.folder / "blocking" / "2.01_start_preview.png"
@@ -189,7 +189,7 @@ class Hardening(unittest.TestCase):
         Image.new("RGB", (16, 16), (1, 2, 3)).save(ref1)
         Image.new("RGB", (16, 16), (4, 5, 6)).save(ref2)
         card = self.tmp / "shots" / "2.01" / "shot.yaml"
-        card.write_text(CARD_BACK + "still_refs: [r1.png, r2.png]\n")
+        card.write_text(CARD_BACK + "still_refs: [r1.png, r2.png]\n", encoding="utf-8", newline="\n")
         u = self.unit("2.01")
         render = u.folder / "blocking" / "2.01_start_preview.png"
         # Picture 1 (board) + lola_back + r1 + r2 = 4 > 3
@@ -203,7 +203,7 @@ class Hardening(unittest.TestCase):
         self.assertIn("Interior evening lamp light", prompt)
         self.assertNotIn("skyline", prompt)
         card = self.tmp / "shots" / "1.09" / "shot.yaml"
-        card.write_text(CARD_INSERT + "still_style: false\n")
+        card.write_text(CARD_INSERT + "still_style: false\n", encoding="utf-8", newline="\n")
         _, _, _, prompt2 = still_ad._authored(self.p, FakeComfy(), self.unit("1.09"), "start", render, render)
         self.assertNotIn("Interior evening lamp light", prompt2)
         self.assertNotIn("skyline", prompt2)
@@ -218,7 +218,7 @@ class Hardening(unittest.TestCase):
         (u_dir / "shot.yaml").write_text(
             CARD_BACK
             + "still_preserve:\n  start:\n    id: shots/2.01/blocking/2.01_start_id.png\n"
-            "    source: shots/2.01/stills/_hold/bad.png\n"
+            "    source: shots/2.01/stills/_hold/bad.png\n", encoding="utf-8", newline="\n"
         )
         u = self.unit("2.01")
         render = u_dir / "blocking" / "2.01_start_preview.png"
@@ -227,7 +227,7 @@ class Hardening(unittest.TestCase):
 
         # Default source (board preview) passes validation
         (u_dir / "shot.yaml").write_text(
-            CARD_BACK + "still_preserve:\n  start:\n    id: shots/2.01/blocking/2.01_start_id.png\n"
+            CARD_BACK + "still_preserve:\n  start:\n    id: shots/2.01/blocking/2.01_start_id.png\n", encoding="utf-8", newline="\n"
         )
         still_ad._validate_preserve(self.p, self.unit("2.01"), "start", render)
 
@@ -280,7 +280,7 @@ class Hardening(unittest.TestCase):
             guards.rounds(self.p, [u], "stills", [5, 6])
         # Editing shot.yaml changes the fingerprint: multi-seed still requires 1-seed probe first
         card = u.folder / "shot.yaml"
-        card.write_text(card.read_text() + "# tweaked\n")
+        card.write_text(card.read_text(encoding="utf-8") + "# tweaked\n", encoding="utf-8", newline="\n")
         with self.assertRaisesRegex(gates.GateError, "1 seed"):
             guards.rounds(self.p, [self.unit("2.01")], "stills", [5, 6])
         # 1-seed probe is allowed!
@@ -297,7 +297,7 @@ class Hardening(unittest.TestCase):
         api.gate_for_job(self.p, "takes", "2.01")
 
         # Tampering with prompt_book.md invalidates C6 while C7 is pending
-        pb.write_text(pb.read_text() + "\n# tampered\n")
+        pb.write_text(pb.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8", newline="\n")
         c6_state = next(s for s in gates.unit_states(self.p, u) if s.checkpoint == "C6")
         self.assertEqual(c6_state.status, "changed")
         with self.assertRaises(gates.GateError):
@@ -310,16 +310,16 @@ class Hardening(unittest.TestCase):
         # Swap take.start to unapproved still
         s2 = u.folder / "stills" / "2.01_start_s2.png"
         Image.new("RGB", (32, 32), (90, 90, 90)).save(s2)
-        (u.folder / "shot.yaml").write_text(CARD_BACK.replace("2.01_start_s1.png", "2.01_start_s2.png"))
+        (u.folder / "shot.yaml").write_text(CARD_BACK.replace("2.01_start_s1.png", "2.01_start_s2.png"), encoding="utf-8", newline="\n")
         with self.assertRaisesRegex(gates.GateError, "not the unchanged still approved at C5"):
             api.gate_for_job(self.p, "takes", "2.01")
         # Re-approve C6 with prompt_book + approve C7 -> delivered shot stays approved even if prompt_book touched later
-        (u.folder / "shot.yaml").write_text(CARD_BACK)
+        (u.folder / "shot.yaml").write_text(CARD_BACK, encoding="utf-8", newline="\n")
         api.approve(self.p, "C6", "shot:2.01", "go", [self.p.rel(pb)])
         t1 = u.folder / "takes" / "2.01_s1.mp4"
         t1.write_bytes(b"fake-video")
         api.approve(self.p, "C7", "shot:2.01", "take ok", [self.p.rel(t1)])
-        pb.write_text(pb.read_text() + "\n# post-delivery note\n")
+        pb.write_text(pb.read_text(encoding="utf-8") + "\n# post-delivery note\n", encoding="utf-8", newline="\n")
         states = {s.checkpoint: s.status for s in gates.unit_states(self.p, self.unit("2.01"))}
         self.assertEqual(states, {"C4": "approved", "C5": "approved", "C6": "approved", "C7": "approved"})
 
@@ -514,7 +514,7 @@ class Hardening(unittest.TestCase):
         (u_dir / "shot.yaml").write_text(
             CARD_BACK
             + "still_preserve:\n  start:\n    id: shots/2.01/blocking/2.01_photo_id.png\n"
-            "    source: shots/2.01/stills/_hold/src.png\n"
+            "    source: shots/2.01/stills/_hold/src.png\n", encoding="utf-8", newline="\n"
         )
         r = api.review(self.p, "2.01", present=True, vision=False)
         self.assertFalse(r["may_present"])
@@ -535,7 +535,7 @@ class Hardening(unittest.TestCase):
         ImageDraw.Draw(cand).rectangle((20, 20, 60, 70), fill=(120, 110, 100))
         cand.save(u_dir / "stills" / "2.01_start_s1.png")
         (u_dir / "shot.yaml").write_text(
-            CARD_BACK + "still_preserve:\n  start:\n    id: shots/2.01/blocking/2.01_start_id.png\n"
+            CARD_BACK + "still_preserve:\n  start:\n    id: shots/2.01/blocking/2.01_start_id.png\n", encoding="utf-8", newline="\n"
         )
         r = api.review(self.p, "2.01", present=True, vision=False)
         self.assertFalse(r["may_present"])
@@ -547,7 +547,7 @@ class Hardening(unittest.TestCase):
         board = Image.new("RGB", (128, 72), (30, 30, 30))
         ImageDraw.Draw(board).rectangle((64, 0, 127, 71), fill=(210, 200, 190))
         board.save(u_dir / "blocking" / "2.01_start_preview.png")
-        (u_dir / "shot.yaml").write_text(CARD_BACK + "still_denoise: 0.85\n")
+        (u_dir / "shot.yaml").write_text(CARD_BACK + "still_denoise: 0.85\n", encoding="utf-8", newline="\n")
 
         # s1: identical to board on 14/16 tiles, giant red blob on 2 tiles (global MAD > 18, tile median = 0!)
         s1 = board.copy()
@@ -637,7 +637,7 @@ class Hardening(unittest.TestCase):
             "photoreal_ok": True, "photoreal_note": "ok",
             "defects": ["floating grey box"],
         })
-        (u_dir / "shot.yaml").write_text(CARD_BACK + "still_preserve:\n  start:\n    id: shots/2.01/blocking/2.01_start_preview.png\n")
+        (u_dir / "shot.yaml").write_text(CARD_BACK + "still_preserve:\n  start:\n    id: shots/2.01/blocking/2.01_start_preview.png\n", encoding="utf-8", newline="\n")
         with mock.patch.object(review, "_vision_available", return_value=("http://127.0.0.1:11434", "gemma4:26b")), \
              mock.patch.object(review.urllib.request, "urlopen", return_value=FakeResp(json.dumps({"message": {"content": bad_all}}))):
             r2 = api.review(self.p, "2.01", present=True, vision=True)
@@ -650,7 +650,7 @@ class Hardening(unittest.TestCase):
         for s, col in ((1, (200, 40, 40)), (2, (40, 180, 90))):
             Image.new("RGB", (64, 64), col).save(u_dir / "stills" / f"2.01_start_s{s}.png")
         (u_dir / "shot.yaml").write_text(
-            CARD_BACK + "still_checks:\n  - ask: Is the figure in the arch a bare plastic dress form?\n    expect: true\n"
+            CARD_BACK + "still_checks:\n  - ask: Is the figure in the arch a bare plastic dress form?\n    expect: true\n", encoding="utf-8", newline="\n"
         )
         all_ok = json.dumps({"orientation_ok": True, "character_likeness_ok": True, "costume_match_ok": True,
                              "costume_props_ok": True, "preserve_seam_ok": True,
@@ -696,7 +696,7 @@ class Hardening(unittest.TestCase):
         (u_dir / "blocking").mkdir(parents=True, exist_ok=True)
         (u_dir / "stills").mkdir(parents=True, exist_ok=True)
         (u_dir / "shot.yaml").write_text(
-            CARD_BACK + "still_preserve:\n  start:\n    id: shots/2.01/blocking/2.01_start_id.png\n"
+            CARD_BACK + "still_preserve:\n  start:\n    id: shots/2.01/blocking/2.01_start_id.png\n", encoding="utf-8", newline="\n"
         )
         # Board has a dark oak frame + bright inner print + shelf bar at (120..180, 120..180)
         board = Image.new("RGB", (320, 240), (140, 130, 120))

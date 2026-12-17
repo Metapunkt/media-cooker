@@ -15,7 +15,7 @@ from urllib import error, request
 
 from PIL import Image
 
-from . import api
+from . import api, compat
 from .harness import route
 
 DIR = Path(".media-cooker") / "chat"
@@ -162,7 +162,7 @@ def _record_director_approval(p, text, rows, shot, by):
         cand = None
         idx_file = sdir / f"{u.shot}_stills.json"
         if idx_file.is_file():
-            idx = json.loads(idx_file.read_text())
+            idx = json.loads(idx_file.read_text(encoding="utf-8"))
             if str(seed_n) in idx and (p.root / idx[str(seed_n)]).is_file():
                 cand = idx[str(seed_n)]
         if not cand and (sdir / f"{u.id}_start_s{seed_n}.png").is_file():
@@ -205,7 +205,7 @@ def _read(p, session):
     f = _path(p, session)
     if not f.is_file():
         raise LookupError(f"no chat session {session}")
-    rows = [json.loads(line) for line in f.read_text().splitlines() if line.strip()]
+    rows = [json.loads(line) for line in f.read_text(encoding="utf-8").splitlines() if line.strip()]
     if not rows or rows[0].get("kind") != "session":
         raise ValueError(f"{session} is not a chat session")
     return f, rows
@@ -214,15 +214,15 @@ def _read(p, session):
 def _write(f, rows):
     text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
     tmp = f.with_suffix(".jsonl.tmp")
-    tmp.write_text(text)
-    tmp.replace(f)
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    compat.replace(tmp, f)
 
 
 def _live(p, session):
     """The session a turn is writing, so the Studio panel can show the stack while the model is still working."""
     f = _dir(p) / "live.json"
     if session:
-        f.write_text(json.dumps({"session": session}))
+        f.write_text(json.dumps({"session": session}), encoding="utf-8", newline="\n")
     else:
         f.unlink(missing_ok=True)
 
@@ -230,7 +230,7 @@ def _live(p, session):
 def sessions(p):
     out = []
     for f in sorted(_dir(p).glob("*.jsonl")):
-        first = f.read_text().splitlines()
+        first = f.read_text(encoding="utf-8").splitlines()
         if not first:
             continue
         head = json.loads(first[0])
@@ -527,7 +527,7 @@ def _load_scene(p, path):
         raise ValueError("the scene snapshot must be inside the project")
     if not f.is_file():
         raise FileNotFoundError(f"no scene snapshot {path}")
-    data = json.loads(f.read_text())
+    data = json.loads(f.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or "objects" not in data or "materials" not in data:
         raise ValueError("the scene snapshot is missing objects or materials")
     return data
@@ -945,7 +945,7 @@ def report_job(p, session, job):
     actions, reply = [], ""
     try:
         logf = p.root / job["log"] if job.get("log") else None
-        text = logf.read_text(errors="replace") if logf is not None and logf.is_file() else ""
+        text = logf.read_text(errors="replace", encoding="utf-8") if logf is not None and logf.is_file() else ""
         early = (job.get("status") == "failed" and "COOKER " not in text
                  and "out of memory" not in text.lower())
         reply = _converse(p, f, rows, url, model, None, job.get("by"), scene, actions, allow_submit=early)

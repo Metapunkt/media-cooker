@@ -46,7 +46,7 @@ take:
 class Agency(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="cooker_agency_"))
-        (self.tmp / "project.yaml").write_text(CONFIG)
+        (self.tmp / "project.yaml").write_text(CONFIG, encoding="utf-8", newline="\n")
         (self.tmp / "decisions.log").touch()
         (self.tmp / "casting" / "ada" / "voice").mkdir(parents=True)
         Image.new("RGB", (32, 32), (10, 10, 10)).save(self.tmp / "casting" / "ada.png")
@@ -56,7 +56,7 @@ class Agency(unittest.TestCase):
         (d / "stills").mkdir(parents=True)
         (d / "takes").mkdir()
         (d / "blocking").mkdir()
-        (d / "shot.yaml").write_text(CARD)
+        (d / "shot.yaml").write_text(CARD, encoding="utf-8", newline="\n")
         Image.new("RGB", (64, 64), (80, 80, 80)).save(d / "blocking" / "1.01_start_preview.png")
         Image.new("RGB", (64, 64), (90, 90, 90)).save(d / "stills" / "1.01_start_s1.png")
         (d / "takes" / "1.01_s1.mp4").write_bytes(b"fake")
@@ -163,12 +163,12 @@ class Agency(unittest.TestCase):
             self.p, "C5", "shot:1.01", "note",
             "Framed photograph must be the locked plate.",
         )
-        card = (d / "shot.yaml").read_text()
+        card = (d / "shot.yaml").read_text(encoding="utf-8")
         (d / "shot.yaml").write_text(
             card
             + "\nstill_preserve:\n  start:\n    id: shots/1.01/blocking/1.01_photo_id.png\n"
             "    source: shots/1.01/stills/_hold_src.png\n"
-            "    canon: set/plates/locked_plate.png\n"
+            "    canon: set/plates/locked_plate.png\n", encoding="utf-8", newline="\n"
         )
         # reload project units from disk
         self.p = Project(self.tmp)

@@ -30,7 +30,7 @@ def read(project):
     if not project.log.is_file():
         return []
     records = []
-    for n, line in enumerate(project.log.read_text().splitlines(), 1):
+    for n, line in enumerate(project.log.read_text(encoding="utf-8").splitlines(), 1):
         if line.strip():
             try:
                 records.append(json.loads(line) | {"_line": n})
@@ -98,7 +98,7 @@ def append(project, checkpoint, scope, verdict, note, files=(), by="director", e
         "by": by,
         "files": hashed,
     } | (extra or {})
-    with open(project.log, "a") as f:
+    with open(project.log, "a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
     return record
 

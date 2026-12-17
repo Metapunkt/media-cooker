@@ -278,7 +278,7 @@ class COOKER_OT_song_to_edit(bpy.types.Operator):
         bm = Path(abs_path(f"songs/{song['id']}/barmap.json"))
         added = 0
         if bm.is_file():
-            for sec in json.loads(bm.read_text())["sections"]:
+            for sec in json.loads(bm.read_text(encoding="utf-8"))["sections"]:
                 frame = scene.frame_start + int(round(sec["start_s"] * fps))
                 if not any(m.name == sec["name"] and m.frame == frame for m in scene.timeline_markers):
                     scene.timeline_markers.new(sec["name"], frame=frame)
@@ -311,7 +311,7 @@ class COOKER_OT_song_snap(bpy.types.Operator):
             self.report({"ERROR"}, "Put the song in this edit first, after its bar map is made")
             return {"CANCELLED"}
         fps = scene.render.fps / scene.render.fps_base
-        bars = [int(round(anchor.frame_start + t * fps)) for t in json.loads(bm.read_text())["bars"]]
+        bars = [int(round(anchor.frame_start + t * fps)) for t in json.loads(bm.read_text(encoding="utf-8"))["bars"]]
         moved = 0
         for s in [s for s in se.strips if s.select and s != anchor]:
             lo = min(bars, key=lambda b: abs(b - _handle(s, "left")))

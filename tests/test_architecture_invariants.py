@@ -11,6 +11,8 @@ Enforces:
 """
 from __future__ import annotations
 
+import os
+import sys
 import re
 import shutil
 import tempfile
@@ -23,6 +25,10 @@ from media_cooker import api, decisions, metaprompts, project, recipes, review, 
 from media_cooker.adapters import still as still_ad
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# bin/cooker is a POSIX shell script; on Windows start the same server with this interpreter.
+MCP_CMD = ([sys.executable, "-m", "media_cooker", "mcp"] if os.name == "nt"
+           else [str(REPO_ROOT / "bin" / "cooker"), "mcp"])
 
 FORBIDDEN_PROJECT_RE = re.compile(
     r"(seam allowance|\blola\b|l0la|outfitter|outfit_hero_faceless|gèlè|gele_plate|"
@@ -74,7 +80,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
             "working_size: [64, 64]\n"
             "fps: 24\n"
             "still_style: 'Live-action 35mm film still.'\n"
-            "cast: {}\n"
+            "cast: {}\n", encoding="utf-8", newline="\n"
         )
         Image.new("RGB", (64, 64), (30, 35, 40)).save(
             self.tmp / "shots" / "1.01" / "blocking" / "1.01_start_preview.png"
@@ -102,7 +108,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
             "face_visible: false\n"
             "framing: 'MS empty studio table, 35 mm.'\n"
             "still:\n"
-            "  start: 'Photoreal wooden table lit by a brass desk lamp.'\n"
+            "  start: 'Photoreal wooden table lit by a brass desk lamp.'\n", encoding="utf-8", newline="\n"
         )
         p = project.Project(self.tmp)
         pf = api.preflight(p, "1.01")
@@ -146,7 +152,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
             "        path: lookdev/hero_prop.png\n"
             "        crop: [0.20, 0.10, 0.70, 0.50]\n"
             "        tmp_name: hero_detail.png\n"
-            "    prompt_template: 'Room plate. {framing} Copy Picture 2 and Picture 3 detail.'\n"
+            "    prompt_template: 'Room plate. {framing} Copy Picture 2 and Picture 3 detail.'\n", encoding="utf-8", newline="\n"
         )
         (self.tmp / "shots" / "1.01" / "shot.yaml").write_text(
             "id: '1.01'\n"
@@ -154,7 +160,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
             "face_visible: false\n"
             "framing: 'MS bronze statue on stone plinth.'\n"
             "still:\n"
-            "  start: 'Ignored while hero_prop_route is active.'\n"
+            "  start: 'Ignored while hero_prop_route is active.'\n", encoding="utf-8", newline="\n"
         )
         p = project.Project(self.tmp)
         pf = api.preflight(p, "1.01")
@@ -211,7 +217,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
         (self.tmp / "recipes" / "custom_flux_v1.json").write_text(
             '{"name": "custom_flux_v1", "max_images": 2, "defaults": {"steps": 12}, '
             '"graph_template": {"1": {"class_type": "CustomSampler", "inputs": '
-            '{"image": "{{image1}}", "prompt": "{{prompt}}", "seed": "{{seed}}", "steps": "{{steps}}", "w": "{{width}}"}}}}'
+            '{"image": "{{image1}}", "prompt": "{{prompt}}", "seed": "{{seed}}", "steps": "{{steps}}", "w": "{{width}}"}}}}', encoding="utf-8", newline="\n"
         )
         gc = recipes.build("custom_flux_v1", project=p, images=["a.png"], prompt="hello", seed=42, size=(512, 512))
         self.assertEqual(gc["1"]["inputs"]["image"], "a.png")
@@ -245,7 +251,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
             "    id: shots/1.01/blocking/1.01_start_id.png\n"
             "    color: '#FF00FF'\n"
             "still:\n"
-            "  start: 'Photoreal room preserving the framed crimson print.'\n"
+            "  start: 'Photoreal room preserving the framed crimson print.'\n", encoding="utf-8", newline="\n"
         )
         p = project.Project(self.tmp)
         unit = shots.load(p)[0]
@@ -283,14 +289,14 @@ class ArchitectureInvariantsTest(unittest.TestCase):
             "    fail_note: 'add still_refs or explicit obelisk canon rules'\n"
             "    fix_hint: 'lock bronze obelisk to single spire'\n"
             "vision_rubric_notes:\n"
-            "  - 'The bronze obelisk must have exactly one spire.'\n"
+            "  - 'The bronze obelisk must have exactly one spire.'\n", encoding="utf-8", newline="\n"
         )
         (self.tmp / "shots" / "1.01" / "shot.yaml").write_text(
             "id: '1.01'\n"
             "cast: []\n"
             "face_visible: false\n"
             "still:\n"
-            "  start: 'Wide view of the studio room.'\n"
+            "  start: 'Wide view of the studio room.'\n", encoding="utf-8", newline="\n"
         )
         p = project.Project(self.tmp)
         decisions.append(p, "C5", "shot:1.01", "rejected", "Do not invent twin spires on the obelisk", [], "director")
@@ -320,25 +326,25 @@ class ArchitectureInvariantsTest(unittest.TestCase):
     def test_adr_prd_and_skill_governance_consistency(self):
         sys_map = REPO_ROOT / "docs" / "SYSTEM_MAP.md"
         self.assertTrue(sys_map.is_file(), "docs/SYSTEM_MAP.md missing")
-        sys_txt = sys_map.read_text()
+        sys_txt = sys_map.read_text(encoding="utf-8")
         self.assertIn("architectural-decisions", sys_txt)
         self.assertIn("product-requirements", sys_txt)
 
         adr_dir = REPO_ROOT / "docs" / "architectural-decisions"
-        adr_index = (adr_dir / "README.md").read_text()
+        adr_index = (adr_dir / "README.md").read_text(encoding="utf-8")
         adrs = sorted(p for p in adr_dir.glob("[0-9][0-9][0-9][0-9]-*.md"))
         self.assertGreaterEqual(len(adrs), 6)
         for adr in adrs:
             self.assertIn(adr.name, adr_index, f"ADR {adr.name} missing from architectural-decisions/README.md")
 
         prd_dir = REPO_ROOT / "docs" / "product-requirements"
-        prd_index = (prd_dir / "README.md").read_text()
+        prd_index = (prd_dir / "README.md").read_text(encoding="utf-8")
         prds = sorted(p for p in prd_dir.glob("PRD-*.md"))
         self.assertGreaterEqual(len(prds), 3)
         for prd in prds:
             self.assertIn(prd.name, prd_index, f"PRD {prd.name} missing from product-requirements/README.md")
-            self.assertRegex(prd.read_text(), r"\bREQ-[A-Z]+-\d{3}\b", f"PRD {prd.name} missing REQ-* identifiers")
-        gov_prd = (prd_dir / "PRD-AGENT-SKILLS-AND-GOVERNANCE.md").read_text()
+            self.assertRegex(prd.read_text(encoding="utf-8"), r"\bREQ-[A-Z]+-\d{3}\b", f"PRD {prd.name} missing REQ-* identifiers")
+        gov_prd = (prd_dir / "PRD-AGENT-SKILLS-AND-GOVERNANCE.md").read_text(encoding="utf-8")
         for req_id in ("REQ-GOV-006", "REQ-GOV-007", "REQ-GOV-008", "REQ-GOV-009"):
             self.assertIn(req_id, gov_prd)
 
@@ -360,7 +366,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
     def test_c1_baseline_digest_and_ring2_shot_set_locks(self):
         from media_cooker import gates, guards
         (self.tmp / "shots" / "1.01" / "shot.yaml").write_text(
-            "id: '1.01'\ncast: []\nface_visible: false\nstill:\n  start: 'Studio table.'\n"
+            "id: '1.01'\ncast: []\nface_visible: false\nstill:\n  start: 'Studio table.'\n", encoding="utf-8", newline="\n"
         )
         p = project.Project(self.tmp)
         api.approve(p, "C1", "project", "Lock film baseline", ["project.yaml"], "approved", "director")
@@ -369,7 +375,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
 
         # Mutating metaprompts/ or recipes/ after C1 approval flips C1 to 'changed' with zero OS locks
         (self.tmp / "metaprompts").mkdir(exist_ok=True)
-        (self.tmp / "metaprompts" / "stills.yaml").write_text("recipes: {}\n")
+        (self.tmp / "metaprompts" / "stills.yaml").write_text("recipes: {}\n", encoding="utf-8", newline="\n")
         p = project.Project(self.tmp)
         g_c1 = next(g for g in api.status(p)["gates"] if g["checkpoint"] == "C1")
         self.assertEqual(g_c1["status"], "changed")
@@ -379,7 +385,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
         api.approve(p, "C1", "project", "Accept updated metaprompts", ["project.yaml"], "approved", "director")
         self.assertEqual(next(g for g in api.status(p)["gates"] if g["checkpoint"] == "C1")["status"], "approved")
         (self.tmp / "recipes").mkdir(exist_ok=True)
-        (self.tmp / "recipes" / "custom.json").write_text('{"defaults": {"negative_prompt": "cg"}}\n')
+        (self.tmp / "recipes" / "custom.json").write_text('{"defaults": {"negative_prompt": "cg"}}\n', encoding="utf-8", newline="\n")
         self.assertEqual(next(g for g in api.status(p)["gates"] if g["checkpoint"] == "C1")["status"], "changed")
 
         # Ring-2 locks: MCP agents and Studio Chat's LLM cannot change structural pipeline/style keys per shot
@@ -411,7 +417,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
         from media_cooker.runtime import ClaimError
 
         (self.tmp / "shots" / "1.01" / "shot.yaml").write_text(
-            "id: '1.01'\ncast: []\nface_visible: false\nstill:\n  start: 'Studio table.'\n"
+            "id: '1.01'\ncast: []\nface_visible: false\nstill:\n  start: 'Studio table.'\n", encoding="utf-8", newline="\n"
         )
         p = project.Project(self.tmp)
         prop = api.propose(
@@ -434,7 +440,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
         guards._run_state_path(p).parent.mkdir(parents=True, exist_ok=True)
         guards._run_state_path(p).write_text(json.dumps({
             f"stills:{unit.id}": {"time": 9999999999.0, "held": True, "hold_streak": guards.HOLD_STREAK_LIMIT}
-        }))
+        }), encoding="utf-8", newline="\n")
         self.assertTrue(api.status(p)["retrospective_required"])
         pf = api.preflight(p, "1.01")
         self.assertTrue(pf["retrospective_required"])
@@ -458,7 +464,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
         from media_cooker import guards
 
         (self.tmp / "shots" / "1.01" / "shot.yaml").write_text(
-            "id: '1.01'\ncast: []\nface_visible: false\nstill:\n  start: 'Studio table.'\n"
+            "id: '1.01'\ncast: []\nface_visible: false\nstill:\n  start: 'Studio table.'\n", encoding="utf-8", newline="\n"
         )
         p = project.Project(self.tmp)
         api.reviewer_config(p, provider="auto", agent_vision=True, agent_model="gemini-4-carbon", by="director")
@@ -492,7 +498,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
     # 11. Preflight sampler/exposure diagnostics, MCP skill delivery, inspect_crop, & board setup_grey restore
     def test_preflight_sampler_exposure_skills_and_board_restore(self):
         (self.tmp / "shots" / "1.01" / "shot.yaml").write_text(
-            "id: '1.01'\ncast: []\nface_visible: false\nstill:\n  start: 'Studio table in warm daylight.'\n"
+            "id: '1.01'\ncast: []\nface_visible: false\nstill:\n  start: 'Studio table in warm daylight.'\n", encoding="utf-8", newline="\n"
         )
         # Create a dark cool board vs bright warm still_ref to trigger built-in exposure_check warning
         ref_img = self.tmp / "shots" / "1.01" / "warm_ref.png"
@@ -574,15 +580,15 @@ class ArchitectureInvariantsTest(unittest.TestCase):
         import json
         import subprocess
         (self.tmp / "shots" / "1.01" / "shot.yaml").write_text(
-            "id: '1.01'\ncast: []\nface_visible: false\nstill:\n  start: 'Studio table.'\n"
+            "id: '1.01'\ncast: []\nface_visible: false\nstill:\n  start: 'Studio table.'\n", encoding="utf-8", newline="\n"
         )
         proc = subprocess.Popen(
-            [str(REPO_ROOT / "bin" / "cooker"), "mcp"],
-            cwd="/tmp",
+            MCP_CMD,
+            cwd=tempfile.gettempdir(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            text=True, encoding="utf-8",
         )
         try:
             def rpc(msg):
@@ -642,7 +648,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
                         "references": {"back": "casting/hero_back.png"},
                     }
                 },
-            })
+            }), encoding="utf-8", newline="\n"
         )
         mp_dir = self.tmp / "metaprompts"
         mp_dir.mkdir(parents=True, exist_ok=True)
@@ -658,7 +664,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
                         "prompt_template": "Render clean room from Picture 1. {still}",
                     }
                 }
-            })
+            }), encoding="utf-8", newline="\n"
         )
 
         shot_dir = self.tmp / "shots" / "1.01"
@@ -684,7 +690,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
                     "matte": "shots/1.01/blocking/1.01_start_matte.png",
                 },
                 "still": {"start": "Warm room."},
-            })
+            }), encoding="utf-8", newline="\n"
         )
 
         p = api.project(self.tmp)
@@ -703,19 +709,19 @@ class ArchitectureInvariantsTest(unittest.TestCase):
         self.assertEqual(sp_info["stage2_sampler"]["loras"], ["hero_still_v1.safetensors"])
 
         # Unknown key inside still_subject_pass -> preflight fails (ok=False) AND gate_for_job refuses before GPU
-        raw_text = shot_yaml.read_text()
-        shot_yaml.write_text(raw_text.replace("matte:", "unknown_typo_key: 1\n  matte:"))
+        raw_text = shot_yaml.read_text(encoding="utf-8")
+        shot_yaml.write_text(raw_text.replace("matte:", "unknown_typo_key: 1\n  matte:"), encoding="utf-8", newline="\n")
         p_bad = api.project(self.tmp)
         pf_bad = api.preflight(p_bad, "1.01")
         self.assertFalse(pf_bad["ok"])
         self.assertTrue(any("unknown key(s) in still_subject_pass" in e for e in pf_bad["errors"]))
-        shot_yaml.write_text(raw_text)
+        shot_yaml.write_text(raw_text, encoding="utf-8", newline="\n")
 
         # (b) Out-of-band StrReplace edit to a locked structural Ring-2 key on shot.yaml flips C4 to `changed`
         p = api.project(self.tmp)
         u0 = shots.load(p)[0]
         self.assertEqual({s.checkpoint: s.status for s in gates.unit_states(p, u0)}["C4"], "approved")
-        shot_yaml.write_text(raw_text + "still_workflow: custom_hack\n")
+        shot_yaml.write_text(raw_text + "still_workflow: custom_hack\n", encoding="utf-8", newline="\n")
         p_tampered = api.project(self.tmp)
         u_tampered = shots.load(p_tampered)[0]
         c4_state = {s.checkpoint: s for s in gates.unit_states(p_tampered, u_tampered)}["C4"]
@@ -723,7 +729,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
         self.assertIn("locked pipeline keys", c4_state.detail)
         with self.assertRaises(gates.GateError):
             api.gate_for_job(p_tampered, "stills", "1.01")
-        shot_yaml.write_text(raw_text)
+        shot_yaml.write_text(raw_text, encoding="utf-8", newline="\n")
 
         # Legitimate direct-director shot_set on a locked key refreshes C4 shot_locked automatically
         p = api.project(self.tmp)
@@ -821,12 +827,12 @@ class ArchitectureInvariantsTest(unittest.TestCase):
 
         # (f) Live MCP calls on repaired wrappers: shot_set(expected_rev=...), note, claim, release, events(limit=...), review_inspect
         proc = subprocess.Popen(
-            [str(REPO_ROOT / "bin" / "cooker"), "mcp"],
-            cwd="/tmp",
+            MCP_CMD,
+            cwd=tempfile.gettempdir(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            text=True, encoding="utf-8",
         )
         try:
             def rpc(msg):
@@ -890,7 +896,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
             "      back: casting/hero_back.png\n"
             "    canon_back: Picture 2 is the back reference.\n"
             "    costumes_back:\n"
-            "      casual: Loose cream woven shirt.\n"
+            "      casual: Loose cream woven shirt.\n", encoding="utf-8", newline="\n"
         )
         (self.tmp / "metaprompts").mkdir(parents=True, exist_ok=True)
         (self.tmp / "metaprompts" / "stills.yaml").write_text(
@@ -900,7 +906,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
             "    lightning: true\n"
             "    steps: 4\n"
             "    cfg: 1.0\n"
-            "    prompt_template: '{still}'\n"
+            "    prompt_template: '{still}'\n", encoding="utf-8", newline="\n"
         )
         shot_dir = self.tmp / "shots" / "2.01"
         (shot_dir / "blocking").mkdir(parents=True, exist_ok=True)
@@ -924,7 +930,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
             "  steps: 4\n"
             "  cfg: 1.0\n"
             "still:\n"
-            "  start: Warm evening room.\n"
+            "  start: Warm evening room.\n", encoding="utf-8", newline="\n"
         )
 
         p = api.project(self.tmp)
@@ -1053,13 +1059,13 @@ class ArchitectureInvariantsTest(unittest.TestCase):
             from media_cooker import guards, proposals
             guards.record_run(p3, [u3], "stills", held=True)
             guards.record_run(p3, [u3], "stills", held=False, voided=True)
-            rs = json.loads(guards._run_state_path(p3).read_text())
+            rs = json.loads(guards._run_state_path(p3).read_text(encoding="utf-8"))
             self.assertEqual(rs[f"stills:{u3.id}"]["hold_streak"], 1, "transient void must not increment hold_streak")
 
             # Push streak to HOLD_STREAK_LIMIT, then clear via web decision approval_url
             guards._run_state_path(p3).write_text(json.dumps({
                 f"stills:{u3.id}": {"time": 9999999999.0, "held": True, "hold_streak": guards.HOLD_STREAK_LIMIT}
-            }))
+            }), encoding="utf-8", newline="\n")
             self.assertTrue(proposals.retrospective_status(p3, u3, "stills")["retrospective_required"])
 
             dec_req = api.request_approval(
@@ -1108,7 +1114,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
             "    keywords: [bronze arch]\n"
             "    require_still_refs_or_prompt_groups:\n"
             "      - [twin bronze]\n"
-            "    fail_note: need arch ref\n"
+            "    fail_note: need arch ref\n", encoding="utf-8", newline="\n"
         )
         sdir = self.tmp / "shots" / "2.01"
         (sdir / "blocking").mkdir(parents=True, exist_ok=True)
@@ -1128,7 +1134,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
             "  start: 'Flatten collar only; leave everything else unchanged.'\n"
             "take:\n"
             "  start: shots/2.01/stills/2.01_start_s2.png\n"
-            "  prompt: 'Static camera rack focus.'\n"
+            "  prompt: 'Static camera rack focus.'\n", encoding="utf-8", newline="\n"
         )
         p = api.project(self.tmp)
         api.approve(p, "C4", "shot:2.01", "board ok", files=["shots/2.01/blocking/2.01_start_preview.png"], by="director")
@@ -1169,7 +1175,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
                     "fit_to_show": True,
                 },
             }],
-        }))
+        }), encoding="utf-8", newline="\n")
         pkt_c7 = api.review_inspect(p, "2.01")
         self.assertEqual(pkt_c7["stage"], "C7")
         self.assertEqual(len(pkt_c7["items"]), 1)
@@ -1188,7 +1194,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
         # (d) Stage-1 blank fp8 output automatically retries with 4-step Lightning (cfg=1.0)
         (sdir / "shot.yaml").write_text(
             "id: '2.01'\ncast: []\nface_visible: false\nstill_lightning: false\nstill_steps: 20\nstill_cfg: 3.0\n"
-            "still:\n  start: 'Warm studio room.'\n"
+            "still:\n  start: 'Warm studio room.'\n", encoding="utf-8", newline="\n"
         )
         p_fp8 = api.project(self.tmp)
         u_fp8 = shots.load(p_fp8)[0]
@@ -1309,7 +1315,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
         p = api.project(self.tmp)
         shot_dir = self.tmp / "shots" / "1.01"
         shot_dir.mkdir(parents=True, exist_ok=True)
-        (shot_dir / "shot.yaml").write_text("id: '1.01'\nroute: i2v\nstill:\n  start: test\n")
+        (shot_dir / "shot.yaml").write_text("id: '1.01'\nroute: i2v\nstill:\n  start: test\n", encoding="utf-8", newline="\n")
         u = shots.load(p)[0]
         id_path = u.folder / "blocking" / f"{u.id}_start_id.png"
         id_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1350,7 +1356,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
             "name: Test\n"
             "cast:\n"
             "  hero:\n"
-            "    references: [casting/locked/hero_anchor.png]\n"
+            "    references: [casting/locked/hero_anchor.png]\n", encoding="utf-8", newline="\n"
         )
         p = api.project(self.tmp)
 
@@ -1366,7 +1372,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
             "route: i2v\n"
             "camera: {pos: [0, 5, 1.4], target: [0, 0, 1.4]}\n"
             "still:\n"
-            "  start: 'Medium shot of hero.'\n"
+            "  start: 'Medium shot of hero.'\n", encoding="utf-8", newline="\n"
         )
         u = shots.load(p)[0]
 
@@ -1469,7 +1475,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
 
             # Verify approval_resolved event written to events.jsonl
             ev_path = self.tmp / ".media-cooker" / "events.jsonl"
-            ev_lines = [json.loads(line) for line in ev_path.read_text().splitlines() if line.strip()]
+            ev_lines = [json.loads(line) for line in ev_path.read_text(encoding="utf-8").splitlines() if line.strip()]
             resolved_evs = [e for e in ev_lines if e.get("kind") == "approval_resolved" and e.get("id") == dec_id]
             self.assertTrue(resolved_evs, "expected approval_resolved event in events.jsonl")
 
@@ -1665,7 +1671,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="cooker_adr0011_") as td:
             root = Path(td)
             (root / "project.yaml").write_text(
-                "name: AutoRerollTest\nfps: 24\ncast:\n  hero: {}\n"
+                "name: AutoRerollTest\nfps: 24\ncast:\n  hero: {}\n", encoding="utf-8", newline="\n"
             )
             shot_dir = root / "shots" / "1.01"
             (shot_dir / "blocking").mkdir(parents=True)
@@ -1675,7 +1681,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
                 "id: '1.01'\ncast: [hero]\nroute: i2v\nduration: 2\n"
                 "camera: {pos: [0, 0, 1], target: [0, 1, 1], lens_mm: 35}\n"
                 "still:\n  start: initial prompt\n"
-                "take:\n  start: shots/1.01/stills/1.01_start_s1.png\n  prompt: move\n  seeds: [1]\n"
+                "take:\n  start: shots/1.01/stills/1.01_start_s1.png\n  prompt: move\n  seeds: [1]\n", encoding="utf-8", newline="\n"
             )
             p = project.Project(root)
             u = shots.load(p)[0]
@@ -1701,7 +1707,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
                 self.assertFalse(ar["should_reroll"])
                 self.assertEqual(ar["remaining"], 0)
                 self.assertTrue(ar["present_failure_to_director"])
-                (u.folder / "shot.yaml").write_text((u.folder / "shot.yaml").read_text() + f"# off-{kind}\n")
+                (u.folder / "shot.yaml").write_text((u.folder / "shot.yaml").read_text(encoding="utf-8") + f"# off-{kind}\n", encoding="utf-8", newline="\n")
                 u = shots.load(p)[0]
                 with self.assertRaisesRegex(gates.GateError, "auto-reroll is off"):
                     guards.rounds(p, [u], kind, [1] if kind != "block" else None)
@@ -1719,7 +1725,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
                 self.assertFalse(ar1["present_failure_to_director"])
 
                 # Targeted fix -> Re-roll 1 allowed
-                (u.folder / "shot.yaml").write_text((u.folder / "shot.yaml").read_text() + f"# fix1-{kind}\n")
+                (u.folder / "shot.yaml").write_text((u.folder / "shot.yaml").read_text(encoding="utf-8") + f"# fix1-{kind}\n", encoding="utf-8", newline="\n")
                 u = shots.load(p)[0]
                 guards.rounds(p, [u], kind, [2] if kind != "block" else None)
 
@@ -1732,7 +1738,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
                 self.assertFalse(ar2["present_failure_to_director"])
 
                 # Targeted fix -> Re-roll 2 allowed
-                (u.folder / "shot.yaml").write_text((u.folder / "shot.yaml").read_text() + f"# fix2-{kind}\n")
+                (u.folder / "shot.yaml").write_text((u.folder / "shot.yaml").read_text(encoding="utf-8") + f"# fix2-{kind}\n", encoding="utf-8", newline="\n")
                 u = shots.load(p)[0]
                 guards.rounds(p, [u], kind, [3] if kind != "block" else None)
 
@@ -1743,13 +1749,13 @@ class ArchitectureInvariantsTest(unittest.TestCase):
                 self.assertEqual(ar3["used"], 2)
                 self.assertEqual(ar3["remaining"], 0)
                 self.assertTrue(ar3["present_failure_to_director"])
-                (u.folder / "shot.yaml").write_text((u.folder / "shot.yaml").read_text() + f"# fix3-{kind}\n")
+                (u.folder / "shot.yaml").write_text((u.folder / "shot.yaml").read_text(encoding="utf-8") + f"# fix3-{kind}\n", encoding="utf-8", newline="\n")
                 u = shots.load(p)[0]
                 with self.assertRaisesRegex(gates.GateError, "2 autonomous re-rolls exhausted"):
                     guards.rounds(p, [u], kind, [4] if kind != "block" else None)
 
         # Studio add-on exposes the Auto-reroll toggle operator
-        studio_src = (Path(__file__).resolve().parents[1] / "blender/extensions/media_cooker/__init__.py").read_text()
+        studio_src = (Path(__file__).resolve().parents[1] / "blender/extensions/media_cooker/__init__.py").read_text(encoding="utf-8")
         self.assertIn("class COOKER_OT_auto_reroll", studio_src)
         self.assertIn("cooker.auto_reroll", studio_src)
 

@@ -64,13 +64,13 @@ def pack(p, cast_name: str, out=None) -> dict:
             "This is a reference kit, not a locked speaker model.",
         ],
     }
-    (dest / "voice.json").write_text(json.dumps(meta, indent=2) + "\n")
+    (dest / "voice.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8", newline="\n")
     readme = (
         f"# Voice kit: {cast_name}\n\n"
         f"From project **{p.name}**. Reference audio only — not a trained clone.\n\n"
         f"Style: {style or '(none set; add cast.{cast_name}.voice_style in project.yaml)'}\n"
     )
-    (dest / "README.md").write_text(readme)
+    (dest / "README.md").write_text(readme, encoding="utf-8", newline="\n")
     try:
         rel_dest = p.rel(dest)
     except ValueError:

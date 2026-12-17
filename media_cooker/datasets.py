@@ -52,7 +52,7 @@ def config(p, name):
     path = root(p) / name / "dataset.yaml"
     if not path.is_file():
         raise ValueError(f"no dataset {name}: cooker dataset new {name} --cast <name> --trigger <TOKEN>")
-    return yaml.safe_load(path.read_text()) or {}
+    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
 
 
 def batches(p, name):
@@ -120,7 +120,7 @@ def new(p, name, cast, trigger):
         raise ValueError(f"dataset {name} exists")
     for sub in ("batches", "contact", "rejected"):
         (d / sub).mkdir(parents=True, exist_ok=True)
-    (d / "dataset.yaml").write_text(TEMPLATE.format(cast=cast, trigger=trigger))
+    (d / "dataset.yaml").write_text(TEMPLATE.format(cast=cast, trigger=trigger), encoding="utf-8", newline="\n")
     return {"made": [p.rel(d / "dataset.yaml")]}
 
 
@@ -162,7 +162,7 @@ def check(p, name):
             if not cap.is_file():
                 warn.append(f"{f.name}: no caption")
                 continue
-            text = cap.read_text().strip()
+            text = cap.read_text(encoding="utf-8").strip()
             low = text.lower()
             if trigger and not text.startswith(trigger):
                 warn.append(f"{f.name}: the caption should start with {trigger}")
@@ -236,5 +236,5 @@ def export(p, name, out):
         raise ValueError("no approved images to export")
     manifest = {"dataset": name, "cast": cast, "canon": decisions.canon(p, cast), "trigger": cfg.get("trigger"),
                 "control": cfg.get("control"), "images": kept, "held_back": held}
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False) + "\n")
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     return {"made": [str(out)], "images": len(kept), "held_back": held}

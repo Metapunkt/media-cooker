@@ -39,7 +39,7 @@ def _make_film_project(root: Path, extra_cfg: dict | None = None) -> project.Pro
     (root / "casting").mkdir(parents=True, exist_ok=True)
     (root / "casting" / "hero.png").write_bytes(b"PNGDATA_HERO")
     (root / "casting" / "hero_back.png").write_bytes(b"PNGDATA_BACK")
-    (root / "project.yaml").write_text(yaml.safe_dump(cfg))
+    (root / "project.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8", newline="\n")
     (root / "decisions.log").touch()
     shot_dir = root / "shots" / "1.01"
     (shot_dir / "blocking").mkdir(parents=True, exist_ok=True)
@@ -49,7 +49,7 @@ def _make_film_project(root: Path, extra_cfg: dict | None = None) -> project.Pro
         "cast": ["hero"],
         "face_visible": False,
         "still": {"start": "A quiet room."},
-    }))
+    }), encoding="utf-8", newline="\n")
     return project.Project(root)
 
 
@@ -59,7 +59,7 @@ class GitHubIssuesRegressionTest(unittest.TestCase):
             res_film = project.create(Path(td) / "f1", kind="film", name="My Film")
             self.assertEqual(res_film["kind"], "film")
             f1 = Path(td) / "f1"
-            cfg = yaml.safe_load((f1 / "project.yaml").read_text())
+            cfg = yaml.safe_load((f1 / "project.yaml").read_text(encoding="utf-8"))
             self.assertEqual(cfg["kind"], "film")
             self.assertTrue((f1 / "shots").is_dir())
             self.assertTrue((f1 / "casting").is_dir())
@@ -68,7 +68,7 @@ class GitHubIssuesRegressionTest(unittest.TestCase):
 
             res_video = project.create(Path(td) / "v1", kind="video", name="My Video")
             self.assertEqual(res_video["kind"], "film")
-            cfg_v = yaml.safe_load((Path(td) / "v1" / "project.yaml").read_text())
+            cfg_v = yaml.safe_load((Path(td) / "v1" / "project.yaml").read_text(encoding="utf-8"))
             self.assertEqual(cfg_v["kind"], "film")
 
         # Verify CLI parser accepts --kind film and --kind video
@@ -154,7 +154,7 @@ class GitHubIssuesRegressionTest(unittest.TestCase):
             unit = shots.load(p)[0]
             workspace.export_workflow(p, unit, "still", enable=True, overwrite=True)
             wf_path, _ = workspace.workflow_paths(unit, "still")
-            exported = json.loads(wf_path.read_text())
+            exported = json.loads(wf_path.read_text(encoding="utf-8"))
             ks = exported["14"]["inputs"]
             self.assertIsNotNone(ks["cfg"])
             self.assertEqual(ks["cfg"], 1.0)
@@ -162,7 +162,7 @@ class GitHubIssuesRegressionTest(unittest.TestCase):
 
             # Also ensure legacy exported workflows with cfg: null are safely repaired on load
             exported["14"]["inputs"]["cfg"] = None
-            wf_path.write_text(json.dumps(exported))
+            wf_path.write_text(json.dumps(exported), encoding="utf-8", newline="\n")
             loaded_graph, _ = workspace.load_custom_workflow(p, unit, "still", seed=7, prefix="cooker/1.01_start")
             self.assertEqual(loaded_graph["14"]["inputs"]["cfg"], 1.0)
             self.assertEqual(loaded_graph["14"]["inputs"]["seed"], 7)
@@ -191,7 +191,7 @@ class GitHubIssuesRegressionTest(unittest.TestCase):
                 while not pid_file.is_file() and time.time() < deadline:
                     time.sleep(0.05)
                 self.assertTrue(pid_file.is_file(), "child process did not start")
-                child_pid = int(pid_file.read_text().strip())
+                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
                 # Hard-kill the runner (SIGKILL); PR_SET_PDEATHSIG must terminate the child
                 os.kill(runner.pid, signal.SIGKILL)
                 runner.wait(timeout=5)

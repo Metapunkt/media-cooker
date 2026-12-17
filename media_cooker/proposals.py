@@ -41,7 +41,7 @@ def _read_tokens(project) -> dict:
     if not p.is_file():
         return {}
     try:
-        data = json.loads(p.read_text())
+        data = json.loads(p.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -50,7 +50,7 @@ def _read_tokens(project) -> dict:
 def _write_tokens(project, data: dict) -> None:
     p = _tokens_path(project)
     tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     tmp.replace(p)
 
 
@@ -125,7 +125,7 @@ def list_proposals(project, *, status: str | None = None) -> list[dict]:
     if not path.is_file():
         return []
     by_id: dict[str, dict] = {}
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         try:
@@ -189,7 +189,7 @@ def propose(
     if clean_patch is not None:
         rec["patch"] = clean_patch
     with rt.lock():
-        with open(_path(project), "a") as f:
+        with open(_path(project), "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     rt.emit("proposal", by, id=rec["id"], proposal_kind=k, shot=rec["shot"], summary=s[:160])
     return rec
@@ -223,7 +223,7 @@ def resolve(
         updated.update(extra)
     rt = Runtime(project)
     with rt.lock():
-        with open(_path(project), "a") as f:
+        with open(_path(project), "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(updated, ensure_ascii=False) + "\n")
     revoke_token(project, proposal_id)
     rt.emit("proposal_resolved", by, id=proposal_id, status=st)
@@ -247,7 +247,7 @@ def _apply_recipe_patch(project, name: str, spec: dict, *, proposal_id: str, sum
     buf = io.StringIO()
     y.dump(doc, buf)
     tmp = stills_yaml.with_suffix(".yaml.tmp")
-    tmp.write_text(buf.getvalue())
+    tmp.write_text(buf.getvalue(), encoding="utf-8", newline="\n")
     tmp.replace(stills_yaml)
     c1_note = f"Applied proposal {proposal_id} (recipe:{name}): {summary}"
     if note:
@@ -333,7 +333,7 @@ def retrospective_status(project, unit, kind: str = "stills") -> dict:
     run_state = {}
     if state_path.is_file():
         try:
-            run_state = json.loads(state_path.read_text())
+            run_state = json.loads(state_path.read_text(encoding="utf-8"))
         except Exception:
             run_state = {}
     prev = run_state.get(f"{kind}:{unit.id}") or {}
