@@ -2998,7 +2998,7 @@ def after_generation(
     )
     if report.get("action") != "inspect_required":
         from . import shots as shots_mod
-        r_units = shots_mod.by_shot(project, shot)
+        r_units = [u for u in shots_mod.load(project) if u.shot == shot or u.id == shot]
         eff_stage = report.get("stage")
         r_kind = "takes" if eff_stage == "C7" else ("block" if eff_stage == "C4" else "stills")
         if r_units:

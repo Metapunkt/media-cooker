@@ -172,7 +172,7 @@ class ArchitectureInvariantsTest(unittest.TestCase):
 
         # Locked fields enforced generically via recipe declaration
         with self.assertRaises(ValueError):
-            api.shot_set(p, "1.01", "still.start", "Override attempt")
+            api.shot_set(p, "1.01", "still.start", "Override attempt", by="agent:mcp")
 
         # Still generation stages the cropped image + passes recipe params into the graph
         unit = shots.load(p)[0]

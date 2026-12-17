@@ -119,6 +119,7 @@ class Hardening(unittest.TestCase):
             board = Image.new("RGB", (64, 64), (80, 80, 80))
             ImageDraw.Draw(board).rectangle((4, 4, 24, 24), fill=(120, 120, 120))
             board.save(d / "blocking" / f"{sid}_start_preview.png")
+            Image.new("L", (64, 64), 0).save(d / "blocking" / f"{sid}_start_matte.png")
         self.p = Project(self.tmp)
         self._old_actor = os.environ.get("COOKER_ACTOR")
         os.environ["COOKER_ACTOR"] = "director"

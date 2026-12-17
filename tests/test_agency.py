@@ -61,9 +61,14 @@ class Agency(unittest.TestCase):
         Image.new("RGB", (64, 64), (90, 90, 90)).save(d / "stills" / "1.01_start_s1.png")
         (d / "takes" / "1.01_s1.mp4").write_bytes(b"fake")
         self.p = Project(self.tmp)
+        self._old_actor = os.environ.get("COOKER_ACTOR")
         os.environ["COOKER_ACTOR"] = "director"
 
     def tearDown(self):
+        if self._old_actor is None:
+            os.environ.pop("COOKER_ACTOR", None)
+        else:
+            os.environ["COOKER_ACTOR"] = self._old_actor
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_reviewer_defaults_on_and_director_toggles_and_anyone_configures_model(self):
