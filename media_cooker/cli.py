@@ -421,6 +421,15 @@ def cmd_conform(p, a):
     return api.conform(p, a.shot, a.by)
 
 
+def cmd_cut(p, a):
+    res = api.cut(p, render=bool(a.render), excerpt=a.excerpt, out=a.out, by=a.by)
+    if not a.json:
+        print(f"cut: {res['edit_blend']} ({len(res['strips'])} strip(s))")
+        if res.get("rendered"):
+            print(f"rendered: {res['rendered']}")
+    return res
+
+
 def do_block(p, a):
     from . import blocking, sheets
     units = api.units_for(p, a.shot)
@@ -749,6 +758,10 @@ def parser():
     s.add_argument("shot")
     s = cmd("conform", cmd_conform, "copy each unit's approved take to its fixed edit path")
     s.add_argument("shot")
+    s = cmd("cut", cmd_cut, "build edit.blend from conformed strips and optionally render a C8 excerpt or full cut")
+    s.add_argument("--render", action="store_true", help="render the cut to MP4 after building edit.blend")
+    s.add_argument("--excerpt", type=float, help="render only the first N seconds of the cut (e.g. 30)")
+    s.add_argument("--out", help="custom output MP4 path when --render is set")
 
     s = cmd("claim", cmd_claim, "drive a shot yourself; agents cannot change a shot the director has claimed")
     s.add_argument("shot")

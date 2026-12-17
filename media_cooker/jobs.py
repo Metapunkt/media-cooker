@@ -84,10 +84,19 @@ def cancel(rt, job_id, by):
 
 def stop_all(rt, by):
     """Cancel every queued and running job, then stop ComfyUI and background Blender renders."""
-    if not is_director(by) and any(is_director(j["by"]) for j in all_jobs(rt, True)):
+    active = all_jobs(rt, True)
+    if not is_director(by) and any(is_director(j["by"]) for j in active):
         raise ClaimError("the director has jobs in the queue; only the director can stop everything")
-    cancelled = [cancel(rt, j["id"], by)["id"] for j in all_jobs(rt, True)]
-    return cancelled, stop.everything()
+    killed_blender_jobs = [j["id"] for j in active if j.get("status") == "running" and j.get("kind") in ("block", "cut")]
+    cancelled = [cancel(rt, j["id"], by)["id"] for j in active]
+    lines = stop.everything()
+    if killed_blender_jobs:
+        lines = [
+            f"Blender: stopped background render(s) via cancelled job(s) {chr(44).join(killed_blender_jobs)}"
+            if line == "Blender: no background renders" else line
+            for line in lines
+        ]
+    return cancelled, lines
 
 
 def wait(rt, job_id, follow=None, poll=0.5, timeout=None):

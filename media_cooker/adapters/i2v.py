@@ -13,8 +13,45 @@ MODELS = {
     "audio_vae": "ltx-2.5-audio-vae-bf16.safetensors",
     "upscaler": "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
 }
+WAN_MODELS = {
+    "unet": "wan2.2-ti2v-5b-Q4_K_M.gguf",
+    "text": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+    "vae": "wan2.2_vae.safetensors",
+}
 NEG = "pc game, console game, video game, cartoon, childish, ugly, morphing, warping, extra limbs, flicker"
 SIZE = (1280, 704)
+WAN_SIZE = (704, 384)
+
+
+def family(models=None) -> str:
+    """Return 'wan' when models.i2v selects a Wan model (by explicit family or unet filename), else 'ltx'."""
+    m = models or {}
+    fam = str(m.get("family") or "").strip().lower()
+    if fam.startswith("wan"):
+        return "wan"
+    if fam.startswith("ltx"):
+        return "ltx"
+    if "wan" in str(m.get("unet") or "").lower():
+        return "wan"
+    return "ltx"
+
+
+def resolve_models(project) -> dict:
+    """Resolve project.yaml models.i2v with the right family defaults (LTX-2.5 or Wan 2.2)."""
+    from .. import recipes
+    raw = (project.config.get("models") or {}).get("i2v") if project is not None else None
+    base = WAN_MODELS if (isinstance(raw, dict) and family(raw) == "wan") else MODELS
+    return recipes.resolve_models(project, "i2v", base)
+
+
+def size_for(project=None, take=None, models=None) -> tuple[int, int]:
+    """Resolve (width, height) for an i2v take: take.size -> models.i2v.size -> family default."""
+    m = models if models is not None else (resolve_models(project) if project is not None else MODELS)
+    for src in (take or {}, m or {}):
+        sz = src.get("size")
+        if isinstance(sz, (list, tuple)) and len(sz) == 2:
+            return (int(sz[0]), int(sz[1]))
+    return WAN_SIZE if family(m) == "wan" else SIZE
 
 
 def frames_for(seconds, fps):
@@ -37,10 +74,50 @@ def stage(comfy, still, name, size=SIZE):
         tmp.unlink(missing_ok=True)
 
 
-def graph(image, prompt, negative, seed, prefix, frames, fps=24, size=SIZE, strength=0.7, models=None, loras=()):
-    """loras: [(file, strength), ...] stacked on the UNET after load (character video LoRA, etc.)."""
-    m = {**MODELS, **(models or {})}
+def wan_graph(image, prompt, negative, seed, prefix, frames, fps=24, size=WAN_SIZE, models=None, loras=()):
+    """Wan 2.2 TI2V / GGUF single-stage image-to-video graph (fits 8 GB VRAM with Q4 GGUF)."""
+    m = {**WAN_MODELS, **(models or {})}
     w, h = size
+    steps = int(m.get("steps", 20))
+    cfg = float(m.get("cfg", 5.0))
+    shift = float(m.get("shift", 5.0))
+    g = {
+        "1": unet_loader_node(m["unet"]),
+        "2": clip_loader_node(m["text"], "wan"),
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": m["vae"]}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
+        "6": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": negative}},
+        "8": {"class_type": "LoadImage", "inputs": {"image": image}},
+        "10": {"class_type": "WanImageToVideo", "inputs": {
+            "positive": ["5", 0], "negative": ["6", 0], "vae": ["3", 0],
+            "width": w, "height": h, "length": frames, "batch_size": 1, "start_image": ["8", 0],
+        }},
+        "14": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": shift}},
+        "18": {"class_type": "KSampler", "inputs": {
+            "model": ["14", 0], "positive": ["10", 0], "negative": ["10", 1], "latent_image": ["10", 2],
+            "seed": seed, "steps": steps, "cfg": cfg, "sampler_name": "uni_pc", "scheduler": "simple", "denoise": 1.0,
+        }},
+        "30": {"class_type": "VAEDecode", "inputs": {"samples": ["18", 0], "vae": ["3", 0]}},
+        "32": {"class_type": "CreateVideo", "inputs": {"images": ["30", 0], "fps": fps}},
+        "33": {"class_type": "SaveVideo", "inputs": {"video": ["32", 0], "filename_prefix": prefix, "format": "auto", "codec": "auto"}},
+    }
+    model = ["1", 0]
+    for i, (name, strength_model) in enumerate(loras):
+        nid = f"70{i}"
+        g[nid] = {"class_type": "LoraLoaderModelOnly", "inputs": {
+            "model": model, "lora_name": name, "strength_model": float(strength_model)}}
+        model = [nid, 0]
+    g["14"]["inputs"]["model"] = model
+    return g
+
+
+def graph(image, prompt, negative, seed, prefix, frames, fps=24, size=None, strength=0.7, models=None, loras=()):
+    """loras: [(file, strength), ...] stacked on the UNET after load (character video LoRA, etc.)."""
+    if family(models) == "wan":
+        return wan_graph(image, prompt, negative, seed, prefix, frames, fps=fps,
+                         size=size or WAN_SIZE, models=models, loras=loras)
+    m = {**MODELS, **(models or {})}
+    w, h = size or SIZE
     g = {
         "1": unet_loader_node(m["unet"]),
         "2": clip_loader_node(m["text"], "ltxv"),

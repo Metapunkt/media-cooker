@@ -212,16 +212,16 @@ def _build_default_take_graph(project, unit, seed: int = 1) -> dict:
         if c.get("video_lora"):
             loras.append((c["video_lora"], float(c.get("video_lora_strength", 0.75))))
     prompt = " ".join(str(t.get("prompt", "")).split())
-    from . import recipes
-    i2v_models = recipes.resolve_models(project, "i2v", i2v.MODELS)
-    if t.get("end"):
+    i2v_models = i2v.resolve_models(project)
+    i2v_size = i2v.size_for(project, t, i2v_models)
+    if t.get("end") and i2v.family(i2v_models) != "wan":
         guides = [(f"fk_{unit.id}_end.png", t.get("end_at", -1), t.get("end_strength", 0.8))]
         return i2v.guided_graph(
-            image, guides, prompt, neg, seed, f"cooker/{unit.id}", frames, fps,
+            image, guides, prompt, neg, seed, f"cooker/{unit.id}", frames, fps, size=i2v_size,
             strength=float(t.get("strength", 0.7)), models=i2v_models, loras=loras,
         )
     return i2v.graph(
-        image, prompt, neg, seed, f"cooker/{unit.id}", frames, fps,
+        image, prompt, neg, seed, f"cooker/{unit.id}", frames, fps, size=i2v_size,
         strength=float(t.get("strength", 0.7)), models=i2v_models, loras=loras,
     )
 
@@ -258,8 +258,46 @@ def set_workflow_override(project, unit, kind: str, enabled: bool) -> dict:
     return export_workflow(project, unit, kind, enable=bool(enabled), overwrite=False)
 
 
-def load_custom_workflow(project, unit, kind: str, *, seed: int, prefix: str) -> tuple[dict, str] | None:
-    """If the director enabled a custom ComfyUI workflow for (unit, kind), load it with seed & prefix patched."""
+def _patch_workflow_prompts(graph: dict, prompt: str | None, negative: str | None) -> None:
+    """Patch positive/negative CLIP text-encode nodes in a custom workflow so shot.yaml edits take effect."""
+    if not prompt and not negative:
+        return
+    pos_ids: set[str] = set()
+    neg_ids: set[str] = set()
+    for node in graph.values():
+        if not isinstance(node, dict):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        pos_ref = inputs.get("positive")
+        if isinstance(pos_ref, list) and pos_ref:
+            pos_ids.add(str(pos_ref[0]))
+        neg_ref = inputs.get("negative")
+        if isinstance(neg_ref, list) and neg_ref:
+            neg_ids.add(str(neg_ref[0]))
+    text_types = {"CLIPTextEncode", "TextEncodeQwenImageEditPlus"}
+    for nid, node in graph.items():
+        if not isinstance(node, dict):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        ctype = str(node.get("class_type") or "")
+        key = "text" if isinstance(inputs.get("text"), str) else ("prompt" if isinstance(inputs.get("prompt"), str) else None)
+        if key is None or (ctype not in text_types and "TextEncode" not in ctype):
+            continue
+        if prompt and nid in pos_ids and nid not in neg_ids:
+            inputs[key] = prompt
+        elif negative and nid in neg_ids and nid not in pos_ids:
+            inputs[key] = negative
+
+
+def load_custom_workflow(
+    project, unit, kind: str, *, seed: int, prefix: str,
+    prompt: str | None = None, negative: str | None = None,
+) -> tuple[dict, str] | None:
+    """If the director enabled a custom ComfyUI workflow for (unit, kind), load it with seed, prefix & prompts patched."""
     wf_path, meta_path = workflow_paths(unit, kind)
     meta = _read_meta(meta_path)
     if not (meta.get("custom") and wf_path.is_file()):
@@ -284,6 +322,7 @@ def load_custom_workflow(project, unit, kind: str, *, seed: int, prefix: str) ->
             inputs["cfg"] = 1.0
         if "steps" in inputs and inputs["steps"] is None:
             inputs["steps"] = 4
+    _patch_workflow_prompts(graph, prompt, negative)
     out_node = _find_output_node(graph, kind)
     return graph, out_node
 

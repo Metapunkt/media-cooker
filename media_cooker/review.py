@@ -881,9 +881,9 @@ def _check_candidates_present(
                 f"still too similar to board (mad={mad:.1f}, tile_median={tile_mad:.1f}<{board_like_mad}); "
                 "looks unphotorealized / denoise too low"
             )
-        if still_im is not None and unit.cast:
+        if still_im is not None:
             sbox = _subject_box_px(unit, cur_board_im.size, st)
-            if sbox is not None:
+            if sbox is not None and unit.cast:
                 smad = _subject_region_mad(cur_board_im, still_im, sbox)
                 entry["subject_mad"] = round(smad, 2)
                 if smad < subject_proxy_mad:
@@ -892,6 +892,24 @@ def _check_candidates_present(
                         f"cast subject too similar to 3D board proxy (subject_mad={smad:.1f}<{subject_proxy_mad}); "
                         "proxy silhouette/costume was not genuinely replaced — use cast reference or still_subject_pass"
                     )
+            grey_path = unit.folder / "blocking" / f"{unit.id}_{st}_grey.png"
+            if sbox is not None and grey_path.is_file():
+                try:
+                    grey_im = Image.open(grey_path).convert("RGB")
+                    g_sat, g_corr, g_mad = _standin_grey_metrics(grey_im, still_im, sbox)
+                    entry["standin_sat"] = round(g_sat, 1)
+                    if g_corr is not None:
+                        entry["standin_grey_corr"] = round(g_corr, 3)
+                    entry["standin_grey_mad"] = round(g_mad, 1)
+                    if g_sat < 18.0 and (g_mad < 18.0 or (g_corr is not None and g_corr >= 0.78 and g_mad < 28.0)):
+                        entry["status"] = "fail"
+                        corr_s = f"{g_corr:.2f}" if g_corr is not None else "flat"
+                        entry["issues"].append(
+                            f"blocking stand-in appears unchanged (grey clay survival: sat={g_sat:.1f}, "
+                            f"corr={corr_s}, luma_mad={g_mad:.1f}); stand-in primitive was not replaced"
+                        )
+                except OSError:
+                    pass
                 else:
                     cg_bmad = float(thr.get("cg_proxy_trace_board_mad", 22.0))
                     cg_smad = float(thr.get("cg_proxy_trace_subject_mad", 30.0))
@@ -1049,17 +1067,38 @@ def _check_takes_present(
             per.append(entry)
             continue
 
-        # Check every extracted frame for black/flat corruption
+        # Check every extracted frame for black/flat corruption or washout/exposure collapse
+        frame_stats = []
         for fp in frames:
             try:
-                if guards.blank_image(Image.open(fp)):
+                im = Image.open(fp)
+                if guards.blank_image(im):
                     entry["status"] = "fail"
                     entry["issues"].append(f"take frame {fp.name} is black or flat")
                     break
+                frame_stats.append((fp.name, _frame_exposure_stats(im)))
             except OSError as e:
                 entry["status"] = "fail"
                 entry["issues"].append(f"unreadable take frame {fp.name} ({e})")
                 break
+        if entry["status"] != "fail" and frame_stats:
+            start_mean = frame_stats[0][1]["mean"]
+            for fname, st_exp in frame_stats:
+                mean_l, wf, bf = st_exp["mean"], st_exp["white_frac"], st_exp["black_frac"]
+                if (mean_l >= 232.0 and wf >= 0.50) or (wf >= 0.60 and (mean_l - start_mean) >= 55.0):
+                    entry["status"] = "fail"
+                    entry["issues"].append(
+                        f"take frame {fname} washed out to near-white "
+                        f"(mean_luma={mean_l:.1f}, near_white={wf:.0%}, start_luma={start_mean:.1f})"
+                    )
+                    break
+                if mean_l <= 15.0 and bf >= 0.70 and (start_mean - mean_l) >= 50.0:
+                    entry["status"] = "fail"
+                    entry["issues"].append(
+                        f"take frame {fname} collapsed to near-black "
+                        f"(mean_luma={mean_l:.1f}, near_black={bf:.0%}, start_luma={start_mean:.1f})"
+                    )
+                    break
 
         if not face_ok and entry["status"] != "fail":
             try:
@@ -1204,6 +1243,54 @@ def _resolve_vision_cfg(
     }
 
 
+_REPLACE_META_RE = re.compile(
+    r"\breplace\s+(?:the\s+)?(?:grey|gray|3d|blocking|clay|placeholder|plain)\s+"
+    r"(?:(?:grey|gray|3d|blocking|clay|placeholder|plain)\s+)*"
+    r"(?:mannequin|stand-?in|proxy|placeholder|figure|primitive)[^.,;]*?\bwith\b\s*",
+    re.I,
+)
+_PROXY_PHRASE_RE = re.compile(
+    r"\b(?:the\s+)?(?:grey|gray|3d|blocking|clay)\s+"
+    r"(?:mannequin|stand-?in|proxy|placeholder|primitive)\b",
+    re.I,
+)
+
+
+def _sanitize_scene_text(text: str) -> str:
+    """Strip prompt meta-instructions about replacing grey/3D stand-ins so Pass 2 VLMs do not hallucinate them."""
+    s = _REPLACE_META_RE.sub("", text)
+    s = _PROXY_PHRASE_RE.sub("subject", s)
+    s = re.sub(r"\bPicture\s+\d+\b", "the scene", s, flags=re.I)
+    return " ".join(s.split())
+
+
+def _frame_exposure_stats(im) -> dict:
+    """Mean luminance and near-white / near-black pixel fractions for take exposure/washout checks."""
+    g = im.convert("L").resize((160, 90))
+    px = list(g.getdata())
+    n = max(1, len(px))
+    return {
+        "mean": sum(px) / n,
+        "white_frac": sum(1 for v in px if v >= 245) / n,
+        "black_frac": sum(1 for v in px if v <= 10) / n,
+    }
+
+
+def _standin_grey_metrics(grey_im, still_im, box: tuple[int, int, int, int]) -> tuple[float, float | None, float]:
+    """Compare candidate against C4 grey clay pass inside the stand-in box: (mean_saturation, luma_corr, luma_mad)."""
+    from PIL import Image
+    st = still_im.resize(grey_im.size, Image.LANCZOS) if still_im.size != grey_im.size else still_im
+    gc = grey_im.crop(box).resize((48, 72), Image.BILINEAR)
+    sc = st.crop(box).resize((48, 72), Image.BILINEAR)
+    hsv_s = list(sc.convert("HSV").split()[1].getdata())
+    mean_sat = sum(hsv_s) / max(1, len(hsv_s))
+    gl = list(gc.convert("L").getdata())
+    sl = list(sc.convert("L").getdata())
+    luma_mad = sum(abs(a - b) for a, b in zip(gl, sl)) / max(1, len(gl))
+    corr, _ = _luma_corr(gc, sc, size=(24, 36))
+    return mean_sat, corr, luma_mad
+
+
 def _scene_context(unit, state: str = "start") -> str:
     """Concise 1-2 line summary of intentional scene/props so Pass 2 doesn't misflag canon props as AI artefacts."""
     bits = []
@@ -1213,7 +1300,7 @@ def _scene_context(unit, state: str = "start") -> str:
         bits.append(f"Framing: {framing[:160]}")
     elif picture:
         bits.append(f"Shot: {picture[:160]}")
-    still_txt = " ".join(str((unit.data.get("still") or {}).get(state) or "").split())
+    still_txt = _sanitize_scene_text(str((unit.data.get("still") or {}).get(state) or ""))
     if still_txt:
         bits.append(f"Intended elements: {still_txt[:420]}")
     if _preserve_blocks(unit):
@@ -1415,6 +1502,29 @@ def _make_face_compare_strip(board_path: Path, cand_path: Path, cast_ref_path: P
 def _has_cast_ref_check(p, unit) -> bool:
     """True when the shot has cast members and at least one locked cast reference on disk."""
     return bool(unit.cast) and bool(_cast_look_ref_paths(p, unit))
+
+
+def _vision_standin_check(vcfg: dict, grey_board: Path, candidate: Path, keep_alive) -> tuple[bool | None, str]:
+    """Focused 2-image check: is the grey 3D blocking stand-in from Image 1 still visible in Image 2?"""
+    from PIL import Image
+    prompt = (
+        "IMAGE 1 is a 3D grey clay blocking render containing a grey placeholder stand-in figure "
+        "(such as a grey mannequin, sphere-on-cylinder, or untextured clay proxy).\n"
+        "IMAGE 2 is the AI-generated photographic film still.\n"
+        "Question: Is that grey 3D placeholder stand-in still visibly present ANYWHERE in IMAGE 2 "
+        "(either instead of the real person, or left behind in the room as a grey object/prop)?\n"
+        'Return ONLY JSON: {"standin_present": true/false, "note": "one short sentence"}.'
+    )
+    try:
+        parsed = vision.chat_json(
+            vcfg, prompt,
+            [_b64_image(Image.open(grey_board), max_side=768), _b64_image(Image.open(candidate), max_side=1024)],
+            keep_alive=keep_alive, urlopen=urllib.request.urlopen,
+        )
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError, RuntimeError) as e:
+        return None, str(e)
+    ans = parsed.get("standin_present") if isinstance(parsed, dict) else None
+    return (ans if isinstance(ans, bool) else None), str((parsed or {}).get("note") or "")[:200]
 
 
 def _vision_yes_no(vcfg: dict, candidate: Path, question: str, keep_alive) -> tuple[bool | None, str]:
@@ -1661,6 +1771,17 @@ def _vision_check_candidate(
     for d in general_defects:
         reasons.append(f"vision defect: {d}")
 
+    # Pass 2b: focused 2-image stand-in check against C4 grey clay blocking render (when present)
+    standin_present: bool | None = None
+    standin_note = ""
+    grey_board = unit.folder / "blocking" / f"{unit.id}_{entry.get('state') or 'start'}_grey.png"
+    if grey_board.is_file():
+        standin_present, standin_note = _vision_standin_check(cfg, grey_board, candidate, "30s" if still_checks else keep_alive)
+        if standin_present is True:
+            reasons.append(f"vision stand-in: {standin_note or 'grey 3D blocking stand-in still present in candidate'}")
+        elif standin_present is None:
+            reasons.append(f"vision stand-in check unanswered (fail closed): {standin_note}")
+
     # Pass 3: per-shot literal yes/no checks (fail closed on unanswered/None)
     answers = []
     for idx, check in enumerate(still_checks):
@@ -1688,6 +1809,7 @@ def _vision_check_candidate(
         "face_subject_ok": quality.get("face_subject_ok"),
         "objects_artifacts_ok": quality.get("objects_artifacts_ok"),
         "fit_to_show": quality.get("fit_to_show"),
+        "standin_present": standin_present,
         "checks": answers,
         "defects": defects + [d for d in general_defects if d not in defects],
     }

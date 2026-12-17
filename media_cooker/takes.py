@@ -69,19 +69,22 @@ def run(project, units, only_seeds=None):
                 print(f"COOKER TAKE {video} {time.time() - t0:.0f}s", flush=True)
                 made.append(video)
             continue
+        i2v_models = i2v.resolve_models(project)
+        i2v_size = i2v.size_for(project, t, i2v_models)
         frames = t.get("frames") or i2v.frames_for(u.data["duration"], fps)
-        image = i2v.stage(comfy, project.root / t["start"], f"fk_{u.id}_start.png")
-        neg = i2v.NEG + ", " + " ".join(t.get("negative", "").split())
+        image = i2v.stage(comfy, project.root / t["start"], f"fk_{u.id}_start.png", size=i2v_size)
+        neg = i2v.NEG + (", " + " ".join(t.get("negative", "").split()) if t.get("negative") else "")
         guides = []
-        if t.get("end"):
-            end = i2v.stage(comfy, project.root / t["end"], f"fk_{u.id}_end.png")
+        if t.get("end") and i2v.family(i2v_models) != "wan":
+            end = i2v.stage(comfy, project.root / t["end"], f"fk_{u.id}_end.png", size=i2v_size)
             guides = [(end, t.get("end_at", -1), t.get("end_strength", 0.8))]
             if t.get("hold_strength") and t.get("end_at", -1) != -1:
                 guides.append((end, -1, t["hold_strength"]))
         # Mid-roll prop / set-dressing locks (see adapters/preserve.py). Built once per unit.
-        for path, idx, strength in preserve.build(project, u, t, frames, out_dir / "_preserve"):
-            name = i2v.stage(comfy, path, f"fk_{u.id}_preserve_{path.stem}.png")
-            guides.append((name, idx, strength))
+        if i2v.family(i2v_models) != "wan":
+            for path, idx, strength in preserve.build(project, u, t, frames, out_dir / "_preserve"):
+                name = i2v.stage(comfy, path, f"fk_{u.id}_preserve_{path.stem}.png", size=i2v_size)
+                guides.append((name, idx, strength))
         loras, triggers = [], []
         cast = project.config.get("cast") or {}
         for who in u.cast:
@@ -101,17 +104,18 @@ def run(project, units, only_seeds=None):
         from . import workspace
         for seed in only_seeds or t.get("seeds", [1, 2, 3, 4]):
             t0 = time.time()
-            custom_loaded = workspace.load_custom_workflow(project, u, "take", seed=seed, prefix=f"cooker/{u.id}")
+            custom_loaded = workspace.load_custom_workflow(
+                project, u, "take", seed=seed, prefix=f"cooker/{u.id}", prompt=prompt, negative=neg
+            )
             if custom_loaded is not None:
                 g, out_node = custom_loaded
                 video = comfy.fetch(comfy.run(g), out_dir / f"{u.id}_{t.get('name', 's')}{seed}.mp4", node=out_node)
             else:
-                i2v_models = recipes.resolve_models(project, "i2v", i2v.MODELS)
                 if guides:
-                    g = i2v.guided_graph(image, guides, prompt, neg, seed, f"cooker/{u.id}", frames, fps,
+                    g = i2v.guided_graph(image, guides, prompt, neg, seed, f"cooker/{u.id}", frames, fps, size=i2v_size,
                                          strength=t.get("strength", 0.7), models=i2v_models, loras=loras)
                 else:
-                    g = i2v.graph(image, prompt, neg, seed, f"cooker/{u.id}", frames, fps,
+                    g = i2v.graph(image, prompt, neg, seed, f"cooker/{u.id}", frames, fps, size=i2v_size,
                                   strength=t.get("strength", 0.7), models=i2v_models, loras=loras)
                 video = comfy.fetch(comfy.run(g), out_dir / f"{u.id}_{t.get('name', 's')}{seed}.mp4", node="33")
             if t.get("audio"):

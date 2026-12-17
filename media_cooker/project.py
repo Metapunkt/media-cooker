@@ -12,7 +12,16 @@ class ProjectError(Exception):
 class Project:
     def __init__(self, root):
         self.root = Path(root).resolve()
-        self.config = yaml.safe_load((self.root / "project.yaml").read_text(encoding="utf-8")) or {}
+        cfg_path = self.root / "project.yaml"
+        try:
+            raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as e:
+            raise ProjectError(f"malformed project.yaml ({cfg_path}): {e}") from None
+        if raw is None:
+            raw = {}
+        if not isinstance(raw, dict):
+            raise ProjectError(f"project.yaml ({cfg_path}) must be a YAML mapping, got {type(raw).__name__}")
+        self.config = raw
         self.name = self.config.get("name", self.root.name)
         self.log = self.root / "decisions.log"
         self.shots_dir = self.root / "shots"
@@ -49,7 +58,7 @@ fps: 24                     # lock at project start; changing later desyncs a fr
 working_size: [1280, 720]   # Qwen still working resolution (w, h)
 
 set: sets/set.blend         # Blender blocking set
-edit: edit.blend            # Blender VSE edit timeline
+edit: edit/edit.blend       # Blender VSE edit timeline
 
 comfy:
   url: http://127.0.0.1:8188
@@ -70,7 +79,7 @@ blender:
 # allow_paid_nodes: false   # ComfyUI API nodes cost credits: true, or a list of node classes, to opt in
 """, encoding="utf-8", newline="\n")
         made = ["project.yaml"]
-        for d in ("shots", "casting", "sets", "metaprompts", "recipes"):
+        for d in ("shots", "casting", "sets", "edit", "metaprompts", "recipes"):
             (root / d).mkdir(exist_ok=True)
             made.append(f"{d}/")
         (root / "decisions.log").touch()

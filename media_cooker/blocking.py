@@ -11,6 +11,7 @@ from pathlib import Path
 from . import gates, guards
 
 RUNNER = Path(__file__).resolve().parents[1] / "blender" / "board.py"
+DEFAULT_HOOK = Path(__file__).resolve().parents[1] / "blender" / "default_hook.py"
 BOARD_PASSES = {"preview", "grey"}
 
 
@@ -21,7 +22,9 @@ def manifest(project, units, passes):
         states = list((u.data.get("blocking") or {}).get("states") or {"frame": {}})
         out_units.append({"id": u.id, "shot": u.shot, "costume": u.data.get("costume", u.parent.get("costume")),
                           "camera": u.data["camera"], "blocking": u.data.get("blocking", {}), "states": states})
-    return {"hook": str(project.root / project.config["blender"]["hook"]), "out": str(units[0].folder / "blocking"),
+    hook_cfg = (project.config.get("blender") or {}).get("hook")
+    hook_path = str(project.root / hook_cfg) if hook_cfg else str(DEFAULT_HOOK)
+    return {"hook": hook_path, "out": str(units[0].folder / "blocking"),
             "size": project.config.get("working_size", [1280, 720]), "passes": passes, "units": out_units}
 
 
@@ -192,11 +195,14 @@ def _run_blender(cmd):
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
-def render(project, units, passes=("grey", "preview", "matte", "plate"), force=False):
+def render(project, units, passes=None, force=False):
     cfg = project.config.get("blender", {})
-    if not cfg.get("binary") or not cfg.get("hook"):
-        raise ValueError("project.yaml needs blender.binary and blender.hook")
-    passes = list(passes)
+    if not cfg.get("binary"):
+        raise ValueError("project.yaml needs blender.binary")
+    if passes is None:
+        passes = ["grey", "preview", "matte", "plate"] if cfg.get("hook") else ["grey", "preview"]
+    else:
+        passes = list(passes)
     by_shot = {}
     for u in units:
         if "camera" not in u.data:

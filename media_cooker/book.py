@@ -33,12 +33,18 @@ def write(project, units):
             neg = talk.NEG + (", " + " ".join(t["negative"].split()) if t.get("negative") else "")
             neg_label = "Negative:"
         else:
+            i2v_models = i2v.resolve_models(project)
+            i2v_fam = i2v.family(i2v_models)
+            i2v_size = i2v.size_for(project, t, i2v_models)
             frames = t.get("frames") or i2v.frames_for(u.data["duration"], fps)
-            if (frames - 1) % 8:
+            if i2v_fam == "wan":
+                if (frames - 1) % 4:
+                    raise ValueError(f"{u.id}: Wan frames must be 4n+1, got {frames}")
+            elif (frames - 1) % 8:
                 raise ValueError(f"{u.id}: frames must be 8n+1, got {frames}")
             seeds = t.get("seeds", [1, 2, 3, 4])
-            length = f"- Length: {frames} frames = {frames / fps:.2f} s at {fps} fps, {i2v.SIZE[0]}x{i2v.SIZE[1]}"
-            detail = [*([f"- End frame: `{t['end']}` (approved at C5), arriving at frame {t.get('end_at', -1)}"
+            length = f"- Length: {frames} frames = {frames / fps:.2f} s at {fps} fps, {i2v_size[0]}x{i2v_size[1]}"
+            detail = [f"- Model: `{i2v_fam}` (`{i2v_models.get('unet')}`)", *([f"- End frame: `{t['end']}` (approved at C5), arriving at frame {t.get('end_at', -1)}"
                          f" with strength {t.get('end_strength', 0.8)}"
                          + (f", held weakly ({t['hold_strength']}) on the last frame" if t.get("hold_strength") else "")]
                         if t.get("end") else []),

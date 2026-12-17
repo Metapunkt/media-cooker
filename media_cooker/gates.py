@@ -35,7 +35,7 @@ NEXT = {
     "C5": "generate start-frame candidates for scene {scene}, make numbered contact sheets, ask the director to pick",
     "C6": "write the prompt book for scene {scene} with estimated GPU time, and ask: go?",
     "C7": "run pilots then takes for scene {scene}; show contact sheets and clips in the cut; ask the director to pick",
-    "C8": "render a 20-40 s excerpt of the cut, then the full cut, and ask: accept, or what is wrong?",
+    "C8": "run `cooker cut --render --excerpt 30` (then full `cooker cut --render`), and ask: accept, or what is wrong?",
 }
 
 

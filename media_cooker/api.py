@@ -723,6 +723,15 @@ def conform(p, shot, by=None):
     return out
 
 
+def cut(p, *, render: bool = False, excerpt: float | None = None, out: str | None = None, by=None):
+    """Build edit.blend from conformed shot strips and optionally render an excerpt or full cut (C8)."""
+    from . import cut as cut_mod
+    who = by or actor_default()
+    res = cut_mod.build(p, render=render, excerpt=excerpt, out=out)
+    Runtime(p).emit("cut", who, edit_blend=res["edit_blend"], rendered=res.get("rendered"), strips=len(res["strips"]))
+    return res
+
+
 # coordination
 
 def claim(p, shot, by=None, note=None):

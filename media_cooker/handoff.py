@@ -148,7 +148,7 @@ def where(p, target: str) -> dict:
         "look": look,
         "aside": aside,
         "lineage": lineage,
-        "edit_blend": _file_entry(p, "edit_blend", p.root / "edit" / "edit.blend", open_with="blender",
+        "edit_blend": _file_entry(p, "edit_blend", p.root / p.config.get("edit", "edit/edit.blend"), open_with="blender",
                                   note="director cut; agents must not save over it while you have it open"),
         "handoff": {
             "take_reins": f"cooker claim {shot} --note \"working in Blender/Comfy on …\"",

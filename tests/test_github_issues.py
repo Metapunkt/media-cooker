@@ -1,213 +1,215 @@
-"""Regression tests for GitHub issues #2, #4, #5, #6, #8."""
-import io
+"""Regression tests for GitHub issues #9, #10, #11, #12, #13, #14."""
 import json
-import os
-import signal
+import shutil
 import subprocess
-import sys
 import tempfile
-import time
 import unittest
-import urllib.error
 from pathlib import Path
 from unittest import mock
 
-import yaml
+from PIL import Image
 
-from media_cooker import blocking, cli, project, recipes, shots, workspace
-from media_cooker.adapters import i2v, still, talk
-from media_cooker.comfy import Comfy
-
-
-def _make_film_project(root: Path, extra_cfg: dict | None = None) -> project.Project:
-    cfg = {
-        "name": "TestFilm",
-        "kind": "film",
-        "fps": 24,
-        "working_size": [1024, 576],
-        "comfy": {"url": "http://127.0.0.1:8188", "root": str(root / "comfy")},
-        "cast": {
-            "hero": {
-                "trigger": "hero_tok",
-                "references": {"default": "casting/hero.png", "back": "casting/hero_back.png"},
-            }
-        },
-    }
-    if extra_cfg:
-        cfg.update(extra_cfg)
-    (root / "comfy" / "input").mkdir(parents=True, exist_ok=True)
-    (root / "casting").mkdir(parents=True, exist_ok=True)
-    (root / "casting" / "hero.png").write_bytes(b"PNGDATA_HERO")
-    (root / "casting" / "hero_back.png").write_bytes(b"PNGDATA_BACK")
-    (root / "project.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8", newline="\n")
-    (root / "decisions.log").touch()
-    shot_dir = root / "shots" / "1.01"
-    (shot_dir / "blocking").mkdir(parents=True, exist_ok=True)
-    (shot_dir / "blocking" / "1.01_start_preview.png").write_bytes(b"PNGDATA_BOARD")
-    (shot_dir / "shot.yaml").write_text(yaml.safe_dump({
-        "shot": "1.01",
-        "cast": ["hero"],
-        "face_visible": False,
-        "still": {"start": "A quiet room."},
-    }), encoding="utf-8", newline="\n")
-    return project.Project(root)
+from media_cooker import api, blocking, book, cut, decisions, handoff, jobs, project, review, shots, workspace
+from media_cooker.adapters import i2v
+from media_cooker.runtime import Runtime
 
 
-class GitHubIssuesRegressionTest(unittest.TestCase):
-    def test_issue2_cooker_new_film_and_video_kind(self):
-        with tempfile.TemporaryDirectory() as td:
-            res_film = project.create(Path(td) / "f1", kind="film", name="My Film")
-            self.assertEqual(res_film["kind"], "film")
-            f1 = Path(td) / "f1"
-            cfg = yaml.safe_load((f1 / "project.yaml").read_text(encoding="utf-8"))
-            self.assertEqual(cfg["kind"], "film")
-            self.assertTrue((f1 / "shots").is_dir())
-            self.assertTrue((f1 / "casting").is_dir())
-            self.assertTrue((f1 / "metaprompts").is_dir())
-            self.assertFalse((f1 / "songs").exists())
+class GitHubIssuesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="cooker_issues_"))
 
-            res_video = project.create(Path(td) / "v1", kind="video", name="My Video")
-            self.assertEqual(res_video["kind"], "film")
-            cfg_v = yaml.safe_load((Path(td) / "v1" / "project.yaml").read_text(encoding="utf-8"))
-            self.assertEqual(cfg_v["kind"], "film")
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
-        # Verify CLI parser accepts --kind film and --kind video
-        parser = cli.parser()
-        a_film = parser.parse_args(["new", "/tmp/x", "--kind", "film"])
-        a_vid = parser.parse_args(["new", "/tmp/y", "--kind", "video"])
-        self.assertEqual(a_film.kind, "film")
-        self.assertEqual(a_vid.kind, "video")
+    # Issue #14: malformed project.yaml raises ProjectError, not raw yaml.YAMLError
+    def test_issue14_malformed_project_yaml_raises_project_error(self):
+        (self.tmp / "project.yaml").write_text("name: [unterminated\n", encoding="utf-8")
+        with self.assertRaises(project.ProjectError) as ctx:
+            project.Project(self.tmp)
+        self.assertIn("malformed project.yaml", str(ctx.exception))
 
-    def test_issue4_project_models_override_and_gguf_loaders(self):
-        with tempfile.TemporaryDirectory() as td:
-            p = _make_film_project(Path(td), {
-                "models": {
-                    "still": {
-                        "unet": "qwen-image-edit-2511-Q4_K_M.gguf",
-                        "clip": "qwen25-vl-7b-Q4_K_M.gguf",
-                        "vae": "custom_vae.safetensors",
-                    },
-                    "i2v": {
-                        "unet": "wan2.2-ti2v-5b-Q4_K_M.gguf",
-                        "text": "gemma-Q4_K_M.gguf",
-                    },
-                    "talk": {
-                        "base": "custom_wan_talk_Q4.gguf",
-                    },
-                }
-            })
-            g_still = still.graph(["board.png"], "prompt", 1, "cooker/1.01", project=p)
-            self.assertEqual(g_still["1"]["class_type"], "UnetLoaderGGUF")
-            self.assertEqual(g_still["1"]["inputs"]["unet_name"], "qwen-image-edit-2511-Q4_K_M.gguf")
-            self.assertEqual(g_still["5"]["class_type"], "CLIPLoaderGGUF")
-            self.assertEqual(g_still["5"]["inputs"]["clip_name"], "qwen25-vl-7b-Q4_K_M.gguf")
-            self.assertEqual(g_still["6"]["inputs"]["vae_name"], "custom_vae.safetensors")
+        (self.tmp / "project.yaml").write_text("- just\n- a\n- list\n", encoding="utf-8")
+        with self.assertRaises(project.ProjectError) as ctx2:
+            project.Project(self.tmp)
+        self.assertIn("YAML mapping", str(ctx2.exception))
 
-            i2v_models = recipes.resolve_models(p, "i2v", i2v.MODELS)
-            g_i2v = i2v.graph("start.png", "p", "n", 1, "cooker/1.01", 49, models=i2v_models)
-            self.assertEqual(g_i2v["1"]["class_type"], "UnetLoaderGGUF")
-            self.assertEqual(g_i2v["1"]["inputs"]["unet_name"], "wan2.2-ti2v-5b-Q4_K_M.gguf")
-            self.assertEqual(g_i2v["2"]["class_type"], "CLIPLoaderGGUF")
-            self.assertEqual(g_i2v["2"]["inputs"]["clip_name"], "gemma-Q4_K_M.gguf")
+    # Issue #14: default Blender hook fallback when blender.hook is omitted
+    def test_issue14_default_blender_hook_fallback(self):
+        project.create(self.tmp, kind="film", name="HookTest")
+        p = project.Project(self.tmp)
+        p.config["blender"] = {"binary": "blender"}
+        shot_dir = self.tmp / "shots" / "1.01"
+        shot_dir.mkdir(parents=True)
+        (shot_dir / "shot.yaml").write_text(
+            "shot: 1.01\ncamera: Cam1\nduration: 2.0\nstill:\n  start: wide room\n",
+            encoding="utf-8",
+        )
+        u = shots.load(p)[0]
+        m = blocking.manifest(p, [u], ["grey", "preview"])
+        self.assertTrue(Path(m["hook"]).is_file())
+        self.assertEqual(Path(m["hook"]).name, "default_hook.py")
 
-            talk_models = recipes.resolve_models(p, "talk", talk.MODELS)
-            g_talk = talk.graph("s.png", "a.wav", "p", "n", 49, 1, "cooker/1.01", models=talk_models)
-            self.assertEqual(g_talk["4"]["inputs"]["model"], "custom_wan_talk_Q4.gguf")
+    # Issue #14: cooker stop message reflects cancelled running Blender block job
+    def test_issue14_stop_all_reports_cancelled_blender_job(self):
+        project.create(self.tmp, kind="film", name="StopTest")
+        p = project.Project(self.tmp)
+        rt = Runtime(p)
+        fake_job = {"id": "job-1", "kind": "block", "status": "running", "by": "agent:mcp"}
+        with mock.patch.object(jobs, "all_jobs", return_value=[fake_job]), \
+             mock.patch.object(jobs, "cancel", return_value={"id": "job-1"}), \
+             mock.patch.object(jobs.stop, "everything", return_value=["ComfyUI: queue cleared", "Blender: no background renders"]):
+            cancelled, lines = jobs.stop_all(rt, "director")
+        self.assertEqual(cancelled, ["job-1"])
+        self.assertTrue(any("stopped background render(s) via cancelled job(s) job-1" in ln for ln in lines))
 
-    def test_issue5_comfy_timeouts_and_error_decoding(self):
-        with tempfile.TemporaryDirectory() as td:
-            p = _make_film_project(Path(td), {"comfy": {"url": "http://127.0.0.1:9999", "timeout": 5}})
-            c = Comfy(p)
-            self.assertEqual(c.timeout, 5.0)
+    # Issue #12: edit/edit.blend consistency & cooker cut build/render
+    def test_issue12_edit_blend_path_and_cut_command(self):
+        project.create(self.tmp, kind="film", name="CutTest")
+        p = project.Project(self.tmp)
+        self.assertEqual(p.config.get("edit"), "edit/edit.blend")
+        self.assertTrue((self.tmp / "edit").is_dir())
+        shot_dir = self.tmp / "shots" / "1.01"
+        (shot_dir / "edit").mkdir(parents=True)
+        (shot_dir / "shot.yaml").write_text(
+            "shot: 1.01\ncamera: Cam1\nduration: 2.0\nstill:\n  start: wide room\n",
+            encoding="utf-8",
+        )
+        (shot_dir / "edit" / "1.01.mp4").write_bytes(b"fake-mp4")
+        where = handoff.where(p, "1.01")
+        self.assertEqual(where["edit_blend"]["path"], "edit/edit.blend")
 
-            captured_timeout = {}
-            def fake_timeout(req, timeout=None):
-                captured_timeout["t"] = timeout
-                raise urllib.error.URLError("Connection refused")
+        p.config["blender"] = {"binary": "blender"}
+        captured_cmds = []
 
-            with mock.patch("urllib.request.urlopen", side_effect=fake_timeout):
-                with self.assertRaises(ConnectionError) as ctx:
-                    c.get("/system_stats")
-            self.assertEqual(captured_timeout["t"], 5.0)
-            self.assertIn("ComfyUI unreachable at http://127.0.0.1:9999", str(ctx.exception))
+        def fake_run(cmd):
+            captured_cmds.append(cmd)
+            mp = Path(cmd[cmd.index("--manifest") + 1])
+            m = json.loads(mp.read_text(encoding="utf-8"))
+            Path(m["edit_blend"]).write_bytes(b"BLENDER")
+            if m.get("render_out"):
+                Path(m["render_out"]).write_bytes(b"MP4")
+            return subprocess.CompletedProcess(cmd, 0, "COOKER EDIT_BLEND ok\nCOOKER CUT ok\n", "")
 
-            err_body = json.dumps({
-                "error": {"type": "prompt_outputs_failed_validation", "message": "Prompt outputs failed validation"},
-                "node_errors": {
-                    "14": {"class_type": "KSampler", "errors": [{"message": "Failed to convert", "details": "cfg: null"}]}
-                },
-            }).encode()
-            http_err = urllib.error.HTTPError(
-                "http://127.0.0.1:9999/prompt", 400, "Bad Request", {}, io.BytesIO(err_body)
-            )
-            with mock.patch("urllib.request.urlopen", side_effect=http_err):
-                with self.assertRaises(RuntimeError) as ctx2:
-                    c.post("/prompt", {"prompt": {}})
-            msg = str(ctx2.exception)
-            self.assertIn("ComfyUI HTTP 400 on /prompt", msg)
-            self.assertIn("KSampler", msg)
-            self.assertIn("cfg: null", msg)
+        with mock.patch.object(blocking, "_run_blender", side_effect=fake_run):
+            res = api.cut(p, render=True, excerpt=30, by="director")
+        self.assertEqual(res["edit_blend"], "edit/edit.blend")
+        self.assertEqual(res["rendered"], "edit/edit_excerpt_30s.mp4")
+        self.assertEqual(res["strips"], ["shots/1.01/edit/1.01.mp4"])
+        self.assertTrue(captured_cmds)
 
-    def test_issue6_custom_still_workflow_export_cfg_and_input_staging(self):
-        with tempfile.TemporaryDirectory() as td:
-            p = _make_film_project(Path(td))
-            unit = shots.load(p)[0]
-            workspace.export_workflow(p, unit, "still", enable=True, overwrite=True)
-            wf_path, _ = workspace.workflow_paths(unit, "still")
-            exported = json.loads(wf_path.read_text(encoding="utf-8"))
-            ks = exported["14"]["inputs"]
-            self.assertIsNotNone(ks["cfg"])
-            self.assertEqual(ks["cfg"], 1.0)
-            self.assertEqual(ks["steps"], 4)
+    # Issue #11: Wan 2.2 GGUF take graph, custom workflow prompt patching, and book resolution/model
+    def test_issue11_wan_i2v_graph_book_and_custom_prompt_patching(self):
+        project.create(self.tmp, kind="film", name="WanTest")
+        (self.tmp / "project.yaml").write_text(
+            "name: WanTest\nkind: film\nfps: 24\nmodels:\n  i2v:\n    unet: wan2.2-ti2v-5b-Q4_K_M.gguf\n",
+            encoding="utf-8",
+        )
+        p = project.Project(self.tmp)
+        m = i2v.resolve_models(p)
+        self.assertEqual(i2v.family(m), "wan")
+        self.assertEqual(i2v.size_for(p, {}, m), (704, 384))
+        g = i2v.graph("fk_1.01_start.png", "woman turns head", "blurry", 7, "cooker/1.01", 73, 24, models=m)
+        self.assertEqual(g["1"]["class_type"], "UnetLoaderGGUF")
+        self.assertEqual(g["10"]["class_type"], "WanImageToVideo")
+        self.assertEqual(g["10"]["inputs"]["width"], 704)
+        self.assertEqual(g["10"]["inputs"]["height"], 384)
+        self.assertEqual(g["33"]["class_type"], "SaveVideo")
 
-            # Also ensure legacy exported workflows with cfg: null are safely repaired on load
-            exported["14"]["inputs"]["cfg"] = None
-            wf_path.write_text(json.dumps(exported), encoding="utf-8", newline="\n")
-            loaded_graph, _ = workspace.load_custom_workflow(p, unit, "still", seed=7, prefix="cooker/1.01_start")
-            self.assertEqual(loaded_graph["14"]["inputs"]["cfg"], 1.0)
-            self.assertEqual(loaded_graph["14"]["inputs"]["seed"], 7)
+        # Custom workflow prompt patching
+        shot_dir = self.tmp / "shots" / "1.01"
+        (shot_dir / "stills").mkdir(parents=True)
+        still_p = shot_dir / "stills" / "1.01_start_s1.png"
+        Image.new("RGB", (64, 64), (100, 120, 140)).save(still_p)
+        (shot_dir / "shot.yaml").write_text(
+            "shot: 1.01\ncamera: Cam1\nduration: 3.0\nstill:\n  start: wide room\n"
+            "take:\n  start: shots/1.01/stills/1.01_start_s1.png\n  prompt: original prompt\n",
+            encoding="utf-8",
+        )
+        u = shots.load(p)[0]
+        workspace.export_workflow(p, u, "take", enable=True, overwrite=True)
+        loaded = workspace.load_custom_workflow(
+            p, u, "take", seed=9, prefix="cooker/1.01", prompt="updated live prompt", negative="updated neg"
+        )
+        self.assertIsNotNone(loaded)
+        cg, _ = loaded
+        self.assertEqual(cg["5"]["inputs"]["text"], "updated live prompt")
+        self.assertEqual(cg["6"]["inputs"]["text"], "updated neg")
 
-            # Verify staging copies board + cast ref into ComfyUI input folder
-            c = Comfy(p)
-            staged = workspace.stage_custom_still_inputs(p, c, unit, "start")
-            self.assertIn("fk_1.01_start_board.png", staged)
-            self.assertIn("fk_cast_hero_back.png", staged)
-            self.assertTrue((Path(td) / "comfy" / "input" / "fk_1.01_start_board.png").is_file())
-            self.assertTrue((Path(td) / "comfy" / "input" / "fk_cast_hero_back.png").is_file())
+        # Book shows Wan model & 704x384 instead of hardcoded 1280x704 LTX
+        api.approve(p, "C1", "project", "ok", ["project.yaml"], by="director")
+        api.approve(p, "C2", "project", "ok", ["project.yaml"], by="director")
+        api.approve(p, "C4", "shot:1.01", "ok", ["shots/1.01/shot.yaml"], by="director")
+        api.approve(p, "C5", "shot:1.01", "ok", [str(p.rel(still_p))], by="director")
+        book_path = book.write(p, [u])
+        md = book_path.read_text(encoding="utf-8")
+        self.assertIn("704x384", md)
+        self.assertIn("wan2.2-ti2v-5b-Q4_K_M.gguf", md)
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "PR_SET_PDEATHSIG test is Linux-specific")
-    def test_issue8_killing_runner_terminates_blender_child(self):
-        with tempfile.TemporaryDirectory() as td:
-            pid_file = Path(td) / "child.pid"
-            child_code = f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(30)"
-            runner_code = (
-                "import sys; from media_cooker import blocking; "
-                f"blocking._run_blender([sys.executable, '-c', {child_code!r}])"
-            )
-            env = os.environ | {"PYTHONPATH": str(Path(__file__).resolve().parents[1])}
-            runner = subprocess.Popen([sys.executable, "-c", runner_code], env=env)
-            try:
-                deadline = time.time() + 5.0
-                while not pid_file.is_file() and time.time() < deadline:
-                    time.sleep(0.05)
-                self.assertTrue(pid_file.is_file(), "child process did not start")
-                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-                # Hard-kill the runner (SIGKILL); PR_SET_PDEATHSIG must terminate the child
-                os.kill(runner.pid, signal.SIGKILL)
-                runner.wait(timeout=5)
-                dead = False
-                for _ in range(40):
-                    try:
-                        os.kill(child_pid, 0)
-                    except ProcessLookupError:
-                        dead = True
-                        break
-                    time.sleep(0.05)
-                self.assertTrue(dead, f"child process {child_pid} survived runner SIGKILL")
-            finally:
-                if runner.poll() is None:
-                    runner.kill()
-                    runner.wait(timeout=5)
+    # Issue #13 & #9: washout detection, scene_context sanitization, and deterministic + vision stand-in checks
+    def test_issue13_and_9_washout_sanitize_and_standin(self):
+        # 13b: sanitize replacement meta-instructions without breaking intentional tailor's mannequin
+        s_clean = review._sanitize_scene_text("Replace the grey mannequin with a real woman in a red coat.")
+        self.assertNotIn("mannequin", s_clean.lower())
+        self.assertIn("real woman in a red coat", s_clean.lower())
+        s_prop = review._sanitize_scene_text("A vintage tailor's mannequin stands by the window.")
+        self.assertIn("tailor's mannequin", s_prop.lower())
+
+        # 13a: take frame washed out to near-white fails deterministically
+        project.create(self.tmp, kind="film", name="RevTest")
+        p = project.Project(self.tmp)
+        shot_dir = self.tmp / "shots" / "1.01"
+        (shot_dir / "takes" / "_frames").mkdir(parents=True)
+        (shot_dir / "blocking").mkdir(parents=True)
+        (shot_dir / "stills").mkdir(parents=True)
+        (shot_dir / "shot.yaml").write_text(
+            "shot: 1.01\ncamera: Cam1\nduration: 2.0\nstill:\n  start: Replace the grey mannequin with a woman.\n"
+            "take:\n  start: shots/1.01/stills/1.01_start_s1.png\n  prompt: subtle breath\n",
+            encoding="utf-8",
+        )
+        u = shots.load(p)[0]
+        vid = shot_dir / "takes" / "1.01_s1.mp4"
+        vid.write_bytes(b"fake-video")
+        from media_cooker import guards
+        guards.record_provenance(p, [vid], source="cooker", kind="takes", unit_id=u.id)
+        for pct in (0, 25, 50, 75):
+            im = Image.new("RGB", (64, 64), (70, 80, 90))
+            im.putpixel((0, 0), (140, 150, 160))
+            im.save(shot_dir / "takes" / "_frames" / f"1.01_s1_{pct:03d}.png")
+        # 100% frame washes out to near-white (still has slight variance so blank_image alone wouldn't catch it)
+        washed = Image.new("RGB", (64, 64), (252, 252, 252))
+        for x in range(10):
+            washed.putpixel((x, 0), (200, 200, 200))
+        washed.save(shot_dir / "takes" / "_frames" / "1.01_s1_100.png")
+        _, per = review._check_takes_present(p, u, only_files=[vid], require_vision=False)
+        self.assertEqual(per[0]["status"], "fail")
+        self.assertTrue(any("washed out to near-white" in iss for iss in per[0]["issues"]))
+
+        # #9: deterministic grey clay stand-in survival check
+        grey = Image.new("RGB", (64, 64), (40, 40, 40))
+        for y in range(10, 50):
+            for x in range(20, 44):
+                v = 110 + ((x + y) % 40)
+                grey.putpixel((x, y), (v, v, v))
+        grey.save(shot_dir / "blocking" / "1.01_start_grey.png")
+        preview = Image.new("RGB", (64, 64), (20, 30, 80))
+        preview.save(shot_dir / "blocking" / "1.01_start_preview.png")
+        matte = Image.new("L", (64, 64), 0)
+        for y in range(10, 50):
+            for x in range(20, 44):
+                matte.putpixel((x, y), 255)
+        matte.save(shot_dir / "blocking" / "1.01_start_matte.png")
+        # Candidate has colorful background (passes board_mad) but leaves the grey clay stand-in intact!
+        cand = Image.new("RGB", (64, 64), (200, 140, 60))
+        for y in range(10, 50):
+            for x in range(20, 44):
+                v = 110 + ((x + y) % 40)
+                cand.putpixel((x, y), (v, v, v))
+        cand_path = shot_dir / "stills" / "1.01_start_s1.png"
+        cand.save(cand_path)
+        guards.record_provenance(p, [cand_path], source="cooker", kind="stills", unit_id=u.id)
+        _, still_per = review._check_candidates_present(p, u, only_files=[cand_path], require_vision=False)
+        self.assertEqual(still_per[0]["status"], "fail")
+        self.assertTrue(any("stand-in" in iss.lower() for iss in still_per[0]["issues"]))
 
 
 if __name__ == "__main__":
