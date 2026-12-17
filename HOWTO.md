@@ -136,8 +136,16 @@ cooker voice pack ada
 ../pipeline/bin/cooker --as director approve C7 shot:1.02 --note "s1 approved" --file shots/1.02/takes/1.02_s1.mp4
 
 # 4. Conform the approved C7 take into shots/<id>/edit/<id>.mp4
-../pipeline/bin/cooker conform 1.02
+cooker conform 1.02
+
+# 5. Finishing & delivery (C8): instrumental score, VSE cut with cards, and mastered MP4
+cooker score --tags "warm cello, sparse piano, winter" --duration 34 --seeds 1,2,3
+cooker cut --audio music/score_s1.wav --render --excerpt 30      # builds edit/edit.blend (Standard transform + cut: cards) & renders excerpt
+cooker cut --audio music/score_s1.wav --render                   # full cut render -> edit/edit_cut.mp4
+cooker deliver --grain 6 --upscale 2 --target-lufs -16           # H.264/AAC master + EBU R128 loudness verification
 ```
+
+Declarative title cards, intertitles, end cards, and default score audio can be placed under `cut:` in `project.yaml` or in `edit/cut.yaml` (`title`, `intertitles: [{before: "2.01", text: "...", seconds: 2.5}]`, `end_card`, `audio`). For independent visual QC in multi-agent setups, see `skills/cooker-critic/SKILL.md` (sub-frontier local Ollama VLMs trigger a warning in `cooker check`).
 
 ---
 

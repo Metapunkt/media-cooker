@@ -140,7 +140,8 @@ The pipeline names capabilities, not models. `project.yaml` maps each capability
 | --- | --- | --- |
 | `still` | Qwen-Image-Edit-2511 + character LoRA | installed, proven |
 | `edit` | Qwen-Image-Edit-2511 | installed, proven |
-| `i2v`, `flf` | LTX 2.3 22B distilled | installed, proven |
+| `i2v`, `flf` | LTX 2.3 22B distilled or Wan 2.2 TI2V/GGUF (`models.i2v`) | installed, proven |
+| `score` | ACE-Step 1.5 turbo (`models.score`, ComfyUI core audio nodes) | built-in (`cooker score`; YuE2 remains for `song`/`music_video`) |
 | `blocked` | LTX 2.3 + IC-LoRA Union Control (depth / canny / pose) | **IC-LoRA not installed** |
 | `identity_ref` | LTX + Licon MSR LoRA | installed; **never tested under its own conditions** (clean full-body reference, short label, 50 fps, "she is alone", ref strength 1.5) |
 | `talk` | Wan 2.1 InfiniteTalk 480p (ADR-013) | installed, proven |
@@ -239,8 +240,9 @@ share the work without conflicts, and section 16 the API any agent hooks into.
 | `cooker takes <shot> [--seeds]` | runs the book (after C6), plain or guided by end frames, with a contact sheet and end-frame likeness (built) |
 | `cooker approve <checkpoint> <scope> --note "<verbatim>" [--file ...]` | records a director decision (built) |
 | `cooker conform <shot>` | copies each unit's approved take to `shots/<id>/edit/<unit>.mp4` (built; normalising and versions to come) |
-| `cooker edit build / sync` | builds or refreshes `edit.blend` (headless, versioned) |
-| `cooker render cut [--excerpt a-b]` | renders and checks the cut |
+| `cooker cut [--audio ...] [--render] [--excerpt s]` | builds `edit/edit.blend` (Standard view transform, declarative `cut:` cards, score audio) and renders excerpt/full cut (built) |
+| `cooker score --tags "..." [--duration s] [--seeds ...]` | generates instrumental film score WAVs under `music/` via ACE-Step 1.5 turbo (built) |
+| `cooker deliver [--grain n] [--upscale f] [--target-lufs -16]` | masters rendered cut with optional Lanczos upscale, temporal grain, linear loudnorm, and EBU R128 verification (built) |
 | `cooker stop` | cancels every job, ComfyUI's queue and running job, and background Blender renders (built) |
 | `cooker shot get <shot>` / `shot set <unit> <key> <value> [--expect hash]` | reads a card; sets one value, comments and layout kept, compare-and-swap (built) |
 | `cooker claim / release <shot>`, `cooker autopilot [on\|off]` | who drives a shot; whether agents may act (built) |
@@ -264,6 +266,7 @@ else `director` on a TTY or `agent:cli` non-interactively). Agents set `COOKER_A
 | `film-review` | fail-closed review gate (`cooker review --present`), vision routing, compact holds vs strict pass verdicts, quarantine |
 | `music-pipeline` | YuE2 round-based song scoring (`M1`–`M4`), stem lift, bar maps, Blender/LMMS DAW sessions |
 | `cooker-visual-qc` | mandatory full-res + `inspect_crop` 1:1 forensic visual audit (silhouette, hands/wrists, hips/legs, costume, likeness, props, seams) |
+| `cooker-critic` | independent, read-only, fresh-context Critic subagent contract (frontier multimodal model + structured `prescription`) |
 | `cooker-diagnose` | root-cause triage tree (*3D blocking vs reference stack vs recipe vs prompt*) without mid-shot baseline drift |
 | `cooker-project-authoring` | authoring `<project>/metaprompts/*.yaml` and `<project>/recipes/*.json` under the `C1` baseline digest |
 | `cooker-retrospective` | two-check anti-scripting & underperforming-skill/recipe escalation (`propose` -> inform director before baseline changes) |
@@ -552,17 +555,17 @@ Tests: `pipeline/tests/test_lessons.py`, `pipeline/tests/test_datasets_fx.py`.
 - **Deferred (needs director OK or more design):** queued upscale job into `polish/`; automatic VSE fps retime; Studio UI buttons for where/reviewer (CLI/MCP/API are enough for agents today).
 Tests for this section: `pipeline/tests/test_agency.py`.
 
-## 20. Architecture Governance, Standalone Core & Deterministic Baseline (ADR 0001–0006)
+## 20. Architecture Governance, Standalone Core & Deterministic Baseline (ADR 0001–0011)
 
 Media Cooker is governed by an append-only ADR + PRD + System Map chain inside `docs/`:
 - **`docs/SYSTEM_MAP.md`** — Layer boundaries, non-negotiable invariants, and the 5-step governance update protocol.
-- **`docs/architectural-decisions/`** (`0001`–`0006`) — Authoritative engine architecture decisions.
+- **`docs/architectural-decisions/`** (`0001`–`0011`) — Authoritative engine architecture decisions.
 - **`docs/product-requirements/`** — Requirement contracts (`REQ-PIPE-*`, `REQ-REV-*`, `REQ-GOV-*`) linked to automated tests.
 
 Key structural contracts enforced by `tests/test_architecture_invariants.py`:
 - **Zero project hardcoding (`ADR 0002`):** `media_cooker/` and `skills/` contain no film-specific paths, cast prose, prop keywords, or chroma assumptions. Specialized still routes and post-stages are explicit opt-in only.
 - **Project metaprompts & versioned recipes (`ADR 0003`):** Projects declare custom prompt templates and still recipes in `<project>/metaprompts/stills.yaml` and custom/override ComfyUI graphs in `<project>/recipes/*.json`; Cooker ships frozen v1 recipes in `media_cooker/recipes/`.
 - **Declarative review rubrics (`ADR 0004`):** Projects declare review thresholds, preserve matte colors, domain taste themes, and `vision_rubric_notes` in `<project>/metaprompts/review.yaml`; Cooker executes them inside the fail-closed present gate.
-- **Modular composable skills (`ADR 0005`):** `skills/film-pipeline/`, `film-review/`, `music-pipeline/`, `record-decision/`, `cooker-visual-qc/`, `cooker-diagnose/`, `cooker-project-authoring/`, and `cooker-retrospective/`.
+- **Modular composable skills (`ADR 0005`):** `skills/film-pipeline/`, `film-review/`, `music-pipeline/`, `record-decision/`, `cooker-visual-qc/`, `cooker-critic/`, `cooker-diagnose/`, `cooker-project-authoring/`, and `cooker-retrospective/`.
 - **Standalone core, peer interfaces & deterministic baseline (`ADR 0006`):** `media_cooker.api` + `.media-cooker/events.jsonl` serve Blender Studio (`director (studio)` + Studio Chat LLM `director (via agent:studio-chat)`), MCP (`agent:mcp`), CLI, and future UIs identically. Approving `C1` hashes `project.yaml`, `metaprompts/*.yaml`, and `recipes/*.json`; non-director agents are blocked from mutating Ring-2 sampler/workflow keys via `shot_set` and submit structured improvement proposals via `propose` (`.media-cooker/proposals.jsonl`).
 

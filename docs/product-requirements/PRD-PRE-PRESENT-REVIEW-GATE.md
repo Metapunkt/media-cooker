@@ -4,7 +4,7 @@ title: Fail-Closed Pre-Present Review Gate & Declarative Project Rubrics
 status: implementing
 version: "1.0"
 owner: director
-last_reviewed: 2026-12-16
+last_reviewed: 2026-12-17
 primary_users: [director, driver_agent, reviewer_agent]
 supersedes: null
 ---
@@ -75,11 +75,13 @@ self-approving on the director's behalf.
 - **REQ-REV-009:** `api.inspect_crop` (and MCP `inspect_crop` / `view`) provides built-in 1:1 crop and side-by-side `compare_to` inspection strictly confined inside `project.root` (eliminating ad-hoc `/tmp/` PIL scripts), while `review.py` promotes only active open director notes into `objectives` so `.media-cooker/reviews/<shot>.json` stays compact.
 - **REQ-REV-010:** `_taste_themes()` scopes shot-specific structural gates (`back`, `plate`, and project-declared themes) strictly to the target shot's card and shot-scoped decisions so sibling shots in the same act never cause false-positive holds (`ADR 0010`).
 - **REQ-REV-011:** Director-togglable `auto_reroll` (`state.json`, CLI `auto-reroll on|off`, Blender Studio Shot panel toggle, MCP `auto_reroll`) allows steering agents up to 2 autonomous targeted re-rolls (`AUTO_REROLL_MAX = 2`) on review holds across boards (`C4`), stills (`C5`), and takes (`C7`), surfacing `auto_reroll` budget metadata on review reports and presenting the failure to the director only after both re-rolls fail (or immediately when toggled off) (`ADR 0011`).
+- **REQ-REV-012:** Deterministic review catches grey-clay 3D stand-in survival against C4 `grey.png` and washed-out/near-black C7 take strip frames; `skills/cooker-critic/SKILL.md` defines the independent read-only Critic subagent contract (preserving `prescription` on hold verdicts); and `vision.model_tier_warning()` / `preflight.py` warns when a sub-frontier local Ollama VLM is configured.
 
 ## Acceptance
 
 - Automated:
-  - `tests/test_architecture_invariants.py` (`REQ-REV-004`, `REQ-REV-006`, `REQ-REV-009`)
+  - `tests/test_architecture_invariants.py` (`REQ-REV-004`, `REQ-REV-006`, `REQ-REV-009`..`011`)
+  - `tests/test_github_issues.py` (`REQ-REV-012`)
   - `tests/test_harness_overhaul.py` (`REQ-REV-001`..`008`)
   - `tests/test_hardening.py`, `tests/test_agency.py`
 - Manual: Steering-agent full-res + zoomed anatomy QC (`skills/cooker-visual-qc/SKILL.md`) and director review.

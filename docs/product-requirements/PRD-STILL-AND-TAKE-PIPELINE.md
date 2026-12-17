@@ -4,7 +4,7 @@ title: Fixed Still & Take Pipeline with Project Metaprompts and Versioned Recipe
 status: implementing
 version: "1.0"
 owner: director
-last_reviewed: 2026-12-12
+last_reviewed: 2026-12-17
 primary_users: [director, driver_agent]
 supersedes: null
 ---
@@ -75,12 +75,14 @@ take so results remain consistent and repeatable across multiple projects.
 - **REQ-PIPE-010:** Clean-plate two-stage subject passes (`stage1_plate` or `plate*` project recipes) load cast `subject_loras`, composite the matte-masked 3D `board_preview` actor/props onto Stage 1's room crop while preserving Stage 1's clean background underneath `mask_back`, default to `fp8`-safe 4-step Lightning (`cfg=1.0`) with automatic Lightning retry fallback and `_void/` cleanup on failure, and reject unknown `still_*` / `still_subject_pass` / `still_preserve` keys in `preflight` (`ADR 0007`).
 - **REQ-PIPE-011:** Project recipes in `metaprompts/stills.yaml` may own Stage-2 topology via `subject_pass: false` (overriding any shot-level `still_subject_pass` block in both `preflight` and `generate`), load cast still LoRAs via `use_cast_loras: true`, and stage dynamic `shot_field` (e.g. unlocked `still_refine_from`), `cast_ref`, and `still_refs` image slots so steering agents can refine near-miss candidates in a single full-frame pass without mutating locked shot keys (`ADR 0008`).
 - **REQ-PIPE-012:** Recipe templates expose decoupled `{identity_triggers}`, `{costume_triggers}`, `{identity_canon}`, and `{costume_canon}` slots in both `still.py` and `preflight.py`, project recipes default `face_detail` to `False` (explicit opt-in), and `face_detail()` supports `face_only: true` plus an outer-band halo guard (`max_edge_shift`) so face likeness passes never corrupt hair, costume, or background (`ADR 0010`).
+- **REQ-PIPE-013:** `adapters/i2v.py` supports built-in Wan 2.2 TI2V/GGUF takes alongside LTX 2.3; `blocking.py` ships a built-in `blender/default_hook.py` fallback when a project has no custom hook; and C8 finishing provides `cooker cut` (`edit/edit.blend`, Standard view transform, declarative `cut:` cards & score audio), `cooker score` (ACE-Step 1.5 turbo instrumental scoring, keeping YuE2 untouched for songs), and `cooker deliver` (Lanczos upscale, temporal grain, linear `alimiter`+`loudnorm`, EBU R128 check).
 
 ## Acceptance
 
 - Automated:
-  - `tests/test_architecture_invariants.py` (`REQ-PIPE-001`..`005`, `REQ-PIPE-008`..`010`)
+  - `tests/test_architecture_invariants.py` (`REQ-PIPE-001`..`005`, `REQ-PIPE-008`..`012`)
   - `tests/test_harness_overhaul.py` (`REQ-PIPE-005`..`008`)
+  - `tests/test_github_issues.py`, `tests/test_finishing.py` (`REQ-PIPE-013`)
   - `tests/test_hardening.py`, `tests/test_preserve.py`, `tests/test_lessons.py`
 - Manual: Visual verification of live stills/takes by director eye at C5/C7.
 
