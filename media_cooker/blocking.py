@@ -225,7 +225,9 @@ def render(project, units, passes=None, force=False):
         finally:
             Path(f.name).unlink(missing_ok=True)
         made = [line.split(" ", 2)[2] for line in proc.stdout.splitlines() if line.startswith("COOKER RENDERED ")]
-        if proc.returncode or len(made) != sum(len(u["states"]) for u in m["units"]) * len(passes):
+        skipped = [line for line in proc.stdout.splitlines() if line.startswith("COOKER SKIP PASS ")]
+        expected = sum(len(u["states"]) for u in m["units"]) * len(passes)
+        if proc.returncode or (len(made) + len(skipped)) != expected:
             tail = "\n".join((proc.stdout + proc.stderr).splitlines()[-30:])
             raise RuntimeError(f"Blender blocking render failed (exit {proc.returncode}):\n{tail}")
         outputs += made

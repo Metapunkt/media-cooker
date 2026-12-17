@@ -56,6 +56,27 @@ def caller_is_agent(caller: str | None = None) -> bool:
     return who.startswith("agent:") or who == "agent" or who.startswith("mcp")
 
 
+_SMALL_LOCAL_VLM_RE = re.compile(
+    r"(?:^|[:/_-])(e[1-9]b|[1-9]b|1[0-4]b|2[0-7]b|mini|tiny|nano|small|moondream)(?:$|[:/_.-])",
+    re.I,
+)
+
+
+def model_tier_warning(provider: str | None, model: str | None) -> str | None:
+    """Warn when a sub-frontier local VLM is configured for holistic film QC."""
+    prov = (provider or "").strip().lower()
+    mod = (model or "").strip()
+    if prov != "ollama" or not mod:
+        return None
+    if _SMALL_LOCAL_VLM_RE.search(mod):
+        return (
+            f"Vision reviewer model {mod!r} (local ollama) is below the recommended frontier multimodal tier "
+            "for holistic film QC (prone to false positives and missed defects). Prefer a frontier multimodal "
+            "Critic agent (provider: auto with agent_vision: true) or API frontier model (anthropic/gemini/openai)."
+        )
+    return None
+
+
 def _is_local_url(url: str) -> bool:
     low = (url or "").lower()
     return any(h in low for h in ("127.0.0.1", "localhost", "0.0.0.0", "[::1]"))

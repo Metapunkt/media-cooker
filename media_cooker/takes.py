@@ -94,7 +94,8 @@ def run(project, units, only_seeds=None):
                 if c.get("trigger"):
                     triggers.append(str(c["trigger"]).strip().rstrip(","))
             elif u.route == "i2v" and who:
-                print(f"COOKER WARN {u.id}: cast.{who} has no video_lora — LTX i2v will drift "
+                fam_label = "Wan" if i2v.family(i2v_models) == "wan" else "LTX"
+                print(f"COOKER WARN {u.id}: cast.{who} has no video_lora - {fam_label} i2v may drift "
                       f"(still LoRA does not apply to takes)", flush=True)
         prompt = identity.prompt(project, u, t["prompt"])
         if triggers:

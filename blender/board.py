@@ -66,9 +66,15 @@ def main():
     scene.render.resolution_x, scene.render.resolution_y = manifest["size"]
     scene.render.resolution_percentage = 100
     scene.render.image_settings.file_format = "PNG"
+    optional_passes = {"matte", "id", "plate"}
     for unit in manifest["units"]:
         for state in unit["states"]:
             for p in manifest["passes"]:
+                if p not in passes:
+                    if p in optional_passes:
+                        print(f"COOKER SKIP PASS {unit['id']} {state} {p} (not defined by hook)", flush=True)
+                        continue
+                    raise KeyError(f"pass {p!r} is not defined by hook {manifest['hook']}; available: {sorted(passes)}")
                 hook.setup(unit, state)
                 restore = passes[p]()
                 path = out / f"{unit['id']}_{state}_{p}.png"

@@ -2263,6 +2263,7 @@ def _evaluate_agent_still_verdict(
         "face_subject_ok": verdict.get("face_subject_ok"),
         "objects_artifacts_ok": verdict.get("objects_artifacts_ok"),
         "fit_to_show": verdict.get("fit_to_show"),
+        "prescription": str(verdict.get("prescription") or "").strip()[:300] or None,
         "checks": answers,
         "defects": seen_d,
         "notes": {
@@ -2299,6 +2300,7 @@ def _evaluate_agent_take_verdict(verdict: dict, *, by: str, model: str) -> tuple
         "motion_camera_ok": verdict.get("motion_camera_ok"),
         "anatomy_quality_ok": verdict.get("anatomy_quality_ok"),
         "fit_to_show": verdict.get("fit_to_show"),
+        "prescription": str(verdict.get("prescription") or "").strip()[:300] or None,
         "defects": defects,
         "notes": {
             k: str(verdict.get(k) or "")[:300]

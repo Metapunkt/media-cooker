@@ -212,5 +212,73 @@ class GitHubIssuesTest(unittest.TestCase):
         self.assertTrue(any("stand-in" in iss.lower() for iss in still_per[0]["issues"]))
 
 
+
+    # Findings #7, #9, #10, #11 + Vision model tier warning + Critic prescription
+    def test_findings_critic_tier_preflight_and_silent_book(self):
+        from media_cooker import preflight, vision
+
+        # Vision tier warning flags small local VLMs, allows frontier API models
+        self.assertIsNotNone(vision.model_tier_warning("ollama", "gemma4:e2b"))
+        self.assertIsNotNone(vision.model_tier_warning("ollama", "gemma4:26b"))
+        self.assertIsNone(vision.model_tier_warning("anthropic", "claude-sonnet-4"))
+        self.assertIsNone(vision.model_tier_warning("gemini", "gemini-2.5-pro"))
+
+        # Preflight warns on 1-seed take, empty negative, Wan drift wording, and sub-tier ollama reviewer
+        project.create(self.tmp, kind="film", name="TierTest")
+        (self.tmp / "project.yaml").write_text(
+            "name: TierTest\nkind: film\nfps: 24\n"
+            "models:\n  i2v:\n    unet: wan2.2-ti2v-5b-Q4_K_M.gguf\n"
+            "cast:\n  mara:\n    ref: casting/mara.png\n"
+            "ollama:\n  model: gemma4:e2b\n",
+            encoding="utf-8",
+        )
+        p = project.Project(self.tmp)
+        shot_dir = self.tmp / "shots" / "1.01"
+        (shot_dir / "stills").mkdir(parents=True)
+        (self.tmp / "casting").mkdir(exist_ok=True)
+        Image.new("RGB", (64, 64), (100, 100, 100)).save(self.tmp / "casting" / "mara.png")
+        still_p = shot_dir / "stills" / "1.01_start_s1.png"
+        Image.new("RGB", (64, 64), (90, 110, 130)).save(still_p)
+        (shot_dir / "shot.yaml").write_text(
+            "shot: 1.01\ncamera: Cam1\nduration: 2.0\nroute: i2v\ncast: [mara]\n"
+            "still:\n  start: wide room\n"
+            "take:\n  start: shots/1.01/stills/1.01_start_s1.png\n  seeds: [1]\n  prompt: subtle breath\n",
+            encoding="utf-8",
+        )
+        pf = preflight.check(p, "1.01")
+        joined = "\n".join(pf["warnings"])
+        self.assertIn("Wan i2v may drift", joined)
+        self.assertIn("only 1 seed", joined)
+        self.assertIn("take.negative is empty", joined)
+        self.assertIn("below the recommended frontier multimodal tier", joined)
+
+        # Silent film book does not claim "keeps the film's own dialogue"
+        u = shots.load(p)[0]
+        api.approve(p, "C1", "project", "ok", ["project.yaml"], by="director")
+        api.approve(p, "C2", "project", "ok", ["project.yaml"], by="director")
+        api.approve(p, "C3", "cast:mara", "ok", ["casting/mara.png"], by="director")
+        api.approve(p, "C4", "shot:1.01", "ok", ["shots/1.01/shot.yaml"], by="director")
+        api.approve(p, "C5", "shot:1.01", "ok", [str(p.rel(still_p))], by="director")
+        md = book.write(p, [u]).read_text(encoding="utf-8")
+        self.assertNotIn("keeps the film's own dialogue", md)
+        self.assertIn("add score or room tone at the C8 cut", md)
+
+        # Critic prescription is preserved on hold verdicts
+        _, _, details = review._evaluate_agent_take_verdict(
+            {
+                "continuity_ok": False,
+                "continuity_note": "envelope vanishes at 75%",
+                "motion_camera_ok": True,
+                "anatomy_quality_ok": True,
+                "fit_to_show": False,
+                "defects": ["envelope disappears"],
+                "prescription": "Lock camera and add negative: disappearing props, glowing sill.",
+            },
+            by="agent:critic",
+            model="claude-sonnet-4",
+        )
+        self.assertEqual(details["prescription"], "Lock camera and add negative: disappearing props, glowing sill.")
+
+
 if __name__ == "__main__":
     unittest.main()

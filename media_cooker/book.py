@@ -77,10 +77,14 @@ def write(project, units):
             lines += ["Fallback: " + t["fallback"].strip(), ""]
     cold = project.config.get("gpu_seconds", {}).get("cold_start", 45)
     talking = any(u.route == "talk" for u in units)
+    has_audio = talking or any(bool((u.data.get("take") or {}).get("audio")) for u in units)
     lines += [f"**Total: {runs} takes, about {(total + cold) / 60:.0f} min of GPU time** (including loading the models once).",
               "Talk takes keep the film's dialogue; for the others, audio from the video model is discarded and the cut"
-              " keeps the film's own dialogue and room tone." if talking else
-              "Audio from the video model is discarded; the cut keeps the film's own dialogue and room tone.", ""]
+              " keeps the film's own dialogue and room tone." if talking else (
+                  "Audio from the video model is discarded; the cut keeps the film's own audio and room tone."
+                  if has_audio else
+                  "Audio from the video model is discarded; add score or room tone at the C8 cut."
+              ), ""]
     path = units[0].folder / "prompt_book.md"
     path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
     return path

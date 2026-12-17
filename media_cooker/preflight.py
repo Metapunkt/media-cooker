@@ -695,12 +695,19 @@ def _take_plan(project, unit) -> dict:
         rel = t.get(key)
         if rel and not (project.root / rel).is_file():
             warnings.append(f"take.{key} not on disk yet: {rel}")
+    from .adapters import i2v as i2v_ad
     cast_cfg = project.config.get("cast") or {}
     if unit.route == "i2v":
+        fam_label = "Wan" if i2v_ad.family(i2v_ad.resolve_models(project)) == "wan" else "LTX"
         for who in unit.cast:
             c = cast_cfg.get(who) or {}
             if not c.get("video_lora"):
-                warnings.append(f"cast.{who} has no video_lora; LTX i2v will drift")
+                warnings.append(f"cast.{who} has no video_lora; {fam_label} i2v may drift")
+    seeds = t.get("seeds")
+    if isinstance(seeds, list) and len(seeds) == 1:
+        warnings.append("take.seeds has only 1 seed; recommend >= 2 seeds to avoid stalling on a single bad roll")
+    if not str(t.get("negative") or "").strip():
+        warnings.append("take.negative is empty; adding negative constraints helps prevent drift/artefacts")
     return {
         "configured": True,
         "route": unit.route,
@@ -750,6 +757,17 @@ def check(project, shot: str) -> dict:
             "open_director_notes": notes,
             "retrospective": retro,
         })
+    from . import vision as vision_mod
+    from .runtime import Runtime
+    if Runtime(project).reviewer():
+        try:
+            vcfg = vision_mod.resolve_config(project, caller=None)
+            if isinstance(vcfg, dict):
+                tw = vision_mod.model_tier_warning(vcfg.get("provider"), vcfg.get("model"))
+                if tw:
+                    all_warnings.append(f"reviewer: {tw}")
+        except Exception:
+            pass
     return {
         "shot": units[0].shot,
         "ok": len(all_errors) == 0,
