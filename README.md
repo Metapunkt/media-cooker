@@ -8,7 +8,7 @@
 
 # Media Cooker — The Generative Media Kit
 
-**Media Cooker** is a director-gated production pipeline for generative film, stills, video, and music. It coordinates **Blender**, **ComfyUI**, local/remote AI agents (via **CLI** and **MCP**), and human creative direction through explicit checkpoints (**C1–C8**), append-only decision logs, and seamless **Open → Edit → Save → Resume** handoffs.
+**Media Cooker** is a production pipeline for generative film, stills, video, and music. It coordinates **Blender**, **ComfyUI**, local/remote AI agents (via **CLI** and **MCP**), and human creative direction through explicit checkpoints (**C1–C8**), append-only decision logs, and seamless **Open → Edit → Save → Resume** handoffs.
 
 ## Key Capabilities
 
